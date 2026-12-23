@@ -1,0 +1,94 @@
+{
+ "name": "NOVA8-170M-obnova-bb2a40e5",
+ "base_id": "bb2a40e5",
+ "source_checkpoint": "evo/director/challengers/NOVA8-170M-obnova-ece9553e-H8-odmena-57b661ab576fb18a.pt",
+ "note": "Last accepted base of the renewal cycle (23 Dec 2026). The cycle names a base by its path: put the joined file at source_checkpoint (see CONTINUE.md).",
+ "config": {
+  "vocab_size": 16384,
+  "d_model": 1024,
+  "d_state": 384,
+  "num_layers": 12,
+  "conv_kernel": 5,
+  "forget_bias": 1.125,
+  "learnable_initial_state": false,
+  "arch": "nova8",
+  "heads": 8,
+  "pattern": "NSNSNSNSNSNN",
+  "mlp_hidden": 2816,
+  "slots": 16
+ },
+ "parameters": 178785628,
+ "dtype": "torch.float32",
+ "tokenizer": "data/text_v4/tokenizer.json (copied here)",
+ "trunk": "NOVA8-170M step 1 415 000 (not published, 2 GB)",
+ "chain": [
+  "trunk",
+  "9a71a8a9",
+  "dd918ec7",
+  "35f6d93e",
+  "cb5d914b",
+  "ff8b123d",
+  "633aef01",
+  "ece9553e",
+  "bb2a40e5"
+ ],
+ "final_measurement_trunk_to_base_300_fresh_tasks": {
+  "d0/f0": [
+   300,
+   300
+  ],
+  "d0/f1": [
+   299,
+   298
+  ],
+  "d1/f0": [
+   260,
+   259
+  ],
+  "d1/f1": [
+   230,
+   268
+  ],
+  "d2/f0": [
+   246,
+   271
+  ],
+  "d2/f1": [
+   187,
+   281
+  ],
+  "d3/f0": [
+   140,
+   268
+  ],
+  "d3/f1": [
+   135,
+   265
+  ]
+ },
+ "last_training": {
+  "kind": "odmena",
+  "odmena": {
+   "steps": 400,
+   "lr": 5e-05,
+   "rank": 16,
+   "seed": 1,
+   "skupina": 8,
+   "na_krok": 8,
+   "teplota": 0.8,
+   "kotva": 0.5,
+   "ulohy": "data/recipes/obnova-ece9553e-odmena-d3f1",
+   "material": "data/recipes/obnova-ece9553e-retaze,data/recipes/obnova-ece9553e-opakovanie"
+  },
+  "package_train": {
+   "steps": 12000,
+   "lr": 5e-05,
+   "rank": 16,
+   "seed": 1,
+   "material": "data/recipes/obnova-cb5d914b-retaze,data/recipes/obnova-cb5d914b-retaze-d2,data/recipes/obnova-cb5d914b-vzor-d2f1,data/recipes/obnova-cb5d914b-opakovanie",
+   "last_blocks": 0,
+   "blocks": "",
+   "full_block": -1
+  }
+ }
+}
