@@ -137,6 +137,57 @@
       "priority": 9,
       "size_gb": 5.6,
       "speed": "fast"
+    },
+    "Itera-Qwen3.8-27B": {
+      "enabled": true,
+      "role": "remote free teacher (IteraCompute API, the Creator 8.11) - only the free model, never a paid one",
+      "domains": [
+        "language",
+        "reasoning",
+        "code",
+        "mentor"
+      ],
+      "languages": [
+        "sk",
+        "cs",
+        "pl",
+        "en",
+        "py",
+        "rs"
+      ],
+      "priority": 0,
+      "speed": "fast",
+      "base_url": "https://api.iteracompute.com/v1",
+      "model_id": "qwen/qwen3.8-27b",
+      "key_file": "~/nova-agent/iteracompute.key",
+      "until": "2026-11-24",
+      "free_only": true,
+      "notes": "Free promotion until 2026-11-24 (00:00 Pacific). The key lives outside the project (chmod 600). A reply with a non-zero cost stops the teacher at once."
+    },
+    "Groq-gpt-oss-120b": {
+      "enabled": true,
+      "role": "remote fast teacher (Groq API, free tier)",
+      "domains": [
+        "language",
+        "reasoning",
+        "code",
+        "mentor"
+      ],
+      "languages": [
+        "sk",
+        "cs",
+        "pl",
+        "en",
+        "py",
+        "rs"
+      ],
+      "priority": 0,
+      "speed": "fast",
+      "base_url": "https://api.groq.com/openai/v1",
+      "model_id": "openai/gpt-oss-120b",
+      "key_file": "~/nova-agent/groq.key",
+      "free_only": true,
+      "notes": "Free Groq API. Key in ~/nova-agent/groq.key (chmod 600)."
     }
   },
   "content_policy": {

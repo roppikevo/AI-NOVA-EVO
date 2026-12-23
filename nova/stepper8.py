@@ -100,4 +100,5 @@ class Stepper8:
 def supports(model: torch.nn.Module) -> bool:
     """True for a generation-8 core in full precision (the fused step works on plain float tensors)."""
     return bool(getattr(model, "carries_state", False)) and hasattr(model, "blocks") and model.embedding.weight.dtype == torch.float32 \
-        and all(hasattr(b, "fc_a") and hasattr(b, "norm1") for b in model.blocks)
+        and all(hasattr(b, "fc_a") and hasattr(b, "norm1") for b in model.blocks) and getattr(model, "ret", None) is None \
+        and getattr(model, "copy", None) is None

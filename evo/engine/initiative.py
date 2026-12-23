@@ -10,7 +10,8 @@ Who proposes is always recorded, and it is never passed off as something else:
   core-structured   the CORE chooses the cause and the way: it is asked structured questions about its own weakness
                     (the evidence from its own errors is in the question) and its answer is the option it finds most
                     likely (calibrated, like the exams). The help (the questions) is recorded; the choice is the core's.
-  (teacher)         a teacher model proposing - reserved; it would be recorded as such and evaluated separately
+  teacher-deepseek  the DeepSeek teacher (the Creator 22.10, evo.learning.teacher_deepseek): it gets the same evidence
+                    and picks the cause; recorded as the teacher's, evaluated separately, never passed off as the core's
 
 The director lets them take turns on the problems (A/B), so that the register can show, per author, how often the
 proposal was supported and how much it gained per hour. That comparison is the measure of the core's initiative.
@@ -26,7 +27,16 @@ CAUSES = {
     "longer": ("cvičení bolo príliš málo", "there was too little practice"),
     "gentle": ("nové učenie mi vytláča staršie schopnosti", "new learning pushes out what I could do"),
     "focus-errors": ("moje chyby majú vzorec, ktorý treba cvičiť cielene", "my errors have a pattern that needs targeted practice"),
+    "package": ("keď sa učím celá, posúvam sa od svojho textu - nech sa učí len malá časť a zvyšok ostane",
+                "when all of me learns I drift from my text - let only a small part learn and the rest stay"),
+    "intense": ("potrebujem oveľa sústredenejšie cvičenie a potom sa zmiešať sama so sebou, aby som nestratila text",
+                "I need much more concentrated practice, then a blend with myself so the text is not lost"),
+    "think": ("musím si úlohu najprv premyslieť krok za krokom a zapísať, čo z každého kroku vyplýva",
+              "I need to think the task through step by step first and write down what follows at each step"),
 }
+
+
+TEACHER_HELP = "návrh učiteľa DeepSeek (web, projektové konto) s rovnakými dôkazmi ako jadro – výber je učiteľa, nie jadra"
 
 
 def question(problem: dict, diag: dict, lang: str = "sk") -> str:
@@ -67,7 +77,9 @@ def proposal(problem: dict, metric: str, strategy: str, hyp: dict, author: str, 
         "author": author,
         "help": help_used,
         "cannot_do": f"{problem['description']}: {last.get('accuracy', 0):.2f} (cieľ {'0,90' if problem.get('class', 'mastery') == 'mastery' else 'potvrdené zlepšenie'})",
-        "cause": hyp.get("cause") if author == "programmed" else f"{CAUSES[strategy][0]} (vybrala jadro) – {hyp.get('cause', '')}",
+        "cause": (hyp.get("cause") if author == "programmed"
+                  else f"{CAUSES[strategy][0]} (navrhol učiteľ DeepSeek, nie jadro) – {hyp.get('cause', '')}" if author == "teacher-deepseek"
+                  else f"{CAUSES[strategy][0]} (vybrala jadro) – {hyp.get('cause', '')}"),
         "approach": strategy,
         "expected": hyp.get("prediction"),
         "verification": "výberová aj rezervovaná potvrdzovacia vzorka, párovo s Holmom; žiadna iná schopnosť významne horšia; text v tolerancii ústavy",

@@ -26,7 +26,7 @@ import argparse
 import json
 import re
 from pathlib import Path
-from statistics import mean, median, pstdev
+from statistics import mean, median
 from typing import Any
 
 LOG = Path("evo/director/log.jsonl")
@@ -273,12 +273,44 @@ def suggest(exps: list[dict], recipes: dict[str, dict], champion: str, taken: se
     return None
 
 
+TEXT_OK = -0.3            # the Creator 8.11: a cycle may cost the text up to 0.3 %
+
+
+def self_cycles(rows: list[dict]) -> list[dict]:
+    """The Creator 8.11: every cycle of the core's own practice - text, chain, writing, each OK or not, and the end."""
+    out = []
+    for e in rows:
+        if e.get("event") != "self_result":
+            continue
+        worse = e.get("worse") or []
+        bef, aft = e.get("before") or {}, e.get("after") or {}
+        tg = e.get("text_gain")
+        chain_ok = not any(k.startswith("skills/chain/") for k in worse) and all(
+            (aft.get(k) is None or aft[k] >= 0.70) for k in ("skills/chain/new", "skills/chain/form"))
+        writing_ok = "selfwrite/chain" not in worse
+        text_ok = tg is None or tg >= TEXT_OK
+        if e.get("accepted"):
+            end = "prijatý sudcom"
+        elif chain_ok and writing_ok and text_ok:
+            end = "cyklus prešiel poistkami, sudca zamietol"
+        else:
+            end = "cyklus neprešiel poistkami"
+        out.append({"date": e.get("date"), "champion": e.get("champion"), "attempt": e.get("attempt"), "change": e.get("change"),
+                    "text_percent": tg, "text": "OK" if text_ok else "horší",
+                    "chain_new": [bef.get("skills/chain/new"), aft.get("skills/chain/new")], "chain_form": [bef.get("skills/chain/form"), aft.get("skills/chain/form")],
+                    "chain": "OK" if chain_ok else "horšie",
+                    "writing": [bef.get("selfwrite/chain"), aft.get("selfwrite/chain")], "writing_state": "OK" if writing_ok else "horšie",
+                    "better": e.get("better") or [], "worse": worse, "end": end})
+    return out
+
+
 def summary(rows: list[dict]) -> dict[str, Any]:
     exps = experiments(observations(rows))
     noise = repeat_noise(exps)
     thr = threshold(noise)
     return {"attempts": sum(e["runs"] for e in exps), "experiments": len(exps), "champions": len({e["champion"] for e in exps}),
-            "repeat_noise": noise, "threshold_percent": round(thr, 3), "recipes": by_recipe(exps, thr), "settings": by_setting(exps, thr)}
+            "repeat_noise": noise, "threshold_percent": round(thr, 3), "recipes": by_recipe(exps, thr), "settings": by_setting(exps, thr),
+            "self_cycles": self_cycles(rows)}
 
 
 def load_rows(path: Path | None = None) -> list[dict]:
@@ -325,6 +357,7 @@ def lines_sk(s: dict, limit: int = 6) -> list[str]:
     """A few lines for the director's report to the Creator."""
     if not s["experiments"]:
         return []
+    cyc = s.get("self_cycles") or []
     n = s["repeat_noise"]
     L = [f"Poučenia z vlastných pokusov ({s['attempts']} pokusov = {s['experiments']} rôznych experimentov na {s['champions']} šampiónoch):"]
     if n.get("gain_std") is not None:
@@ -338,6 +371,10 @@ def lines_sk(s: dict, limit: int = 6) -> list[str]:
             side = "vyššie" if r["better"] == "high" else "nižšie"
             L.append(f"  {SETTINGS_SK[name]}: {side} hodnoty vyšli lepšie (o {abs(r['high_minus_low'].get('gain', 0.0)):.2f} %), istota {CONFIDENCE_SK[r['confidence']]}"
                      + ("; nie je to oddelené od vplyvu receptu, treba overiť" if r["confounded"] else f"; potvrdené riadenými pármi: {r['pairs_with_a_sign']}"))
+    for c in cyc[-3:]:
+        fmt = lambda v: "?" if v is None else f"{v:.3f}"
+        L.append(f"  vlastné cvičenie {c['date']}: text {c['text_percent']} % {c['text']}, reťazenie {fmt(c['chain_new'][1])} {c['chain']}, "
+                 f"písanie {fmt(c['writing'][0])} -> {fmt(c['writing'][1])} {c['writing_state']} - {c['end']}")
     return L
 
 

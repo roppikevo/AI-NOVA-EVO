@@ -74,6 +74,8 @@ def add_layer(ckpt: dict, position: int | None = None, seed: int = 0, kind: str 
         position = n if position is None else max(0, min(n, int(position)))
         silent = ("output_proj.",)
     config["num_layers"] = n + 1
+    if gen8 and 0 <= int(config.get("ret_layer", -1)) and position <= int(config["ret_layer"]):
+        config["ret_layer"] = int(config["ret_layer"]) + 1        # the lookup stays behind the same block
     torch.manual_seed(seed)
     new = _fresh(config)
     old = ckpt["model_state_dict"]
@@ -90,6 +92,71 @@ def add_layer(ckpt: dict, position: int | None = None, seed: int = 0, kind: str 
         else:
             new[key] = old[key].clone().to(new[key].dtype)
     out = _note(ckpt, f"add_layer at {position}: {n} -> {n + 1} layers")
+    out.update({"config": config, "model_state_dict": new})
+    return out
+
+
+def add_retrieval(ckpt: dict, layer: int = 2, dim: int = 256, wv: int = 4, seed: int = 0) -> dict | None:
+    """The optional lookup block of generation 8 (nova/core8.py Retrieval) after block `layer`; its output starts
+    at zero, so the edited model computes exactly what the old one did. None if not gen 8 or it has one already."""
+    config = dict(ckpt["config"])
+    pattern = str(config.get("pattern") or "L" * int(config.get("num_layers", 6)))
+    if not is_gen8(config) or int(config.get("ret_layer", -1)) >= 0 or not 0 <= int(layer) < len(pattern):
+        return None
+    config.update({"ret_layer": int(layer), "ret_dim": int(dim), "ret_wv": int(wv)})
+    torch.manual_seed(seed)
+    new = _fresh(config)
+    old = ckpt["model_state_dict"]
+    for key in new:
+        if key.startswith("ret."):
+            if key == "ret.o.weight":
+                new[key] = torch.zeros_like(new[key])
+            continue
+        new[key] = old[key].clone().to(new[key].dtype)
+    out = _note(ckpt, f"add_retrieval after block {layer}: D={dim}, value = next {wv} states")
+    out.update({"config": config, "model_state_dict": new})
+    return out
+
+
+def widen_query(ckpt: dict, qwin: int = 6, start: float = -30.0) -> dict | None:
+    """The lookup block also reads its query at the qwin-1 positions before (4.11); the new weights of those
+    positions start at -30, so the edited model computes what the old one did. None without a block or if as wide."""
+    config = dict(ckpt["config"])
+    if int(config.get("ret_layer", -1)) < 0 or int(config.get("ret_qwin", 1)) >= int(qwin):
+        return None
+    config["ret_qwin"] = int(qwin)
+    new = _fresh(config)
+    old = ckpt["model_state_dict"]
+    for key in new:
+        if key == "ret.qbias":
+            # 4.11 night: at -30 the new positions get no gradient at all (qbias stayed at -29.9 after 3000 steps,
+            # win_exp) - the recipe starts them at -6 (weight e^-6, nearly exact, but they can learn)
+            b = torch.full_like(new[key], float(start))
+            b[0] = 0.0
+            if key in old:
+                b[:old[key].numel()] = old[key]
+            new[key] = b
+        else:
+            new[key] = old[key].clone().to(new[key].dtype)
+    out = _note(ckpt, f"widen_query: the lookup reads its query at {qwin} positions")
+    out.update({"config": config, "model_state_dict": new})
+    return out
+
+
+def add_copy(ckpt: dict, dim: int = 128, start: float = -6.0, seed: int = 0) -> dict | None:
+    """The copy head of generation 8 (nova/core8.py CopyHead) on the final state; its gate starts nearly shut
+    (sigmoid(start)), so the edited model computes nearly what the old one did. None if not gen 8 or it has one."""
+    config = dict(ckpt["config"])
+    if not is_gen8(config) or int(config.get("copy_dim", 0)) > 0:
+        return None
+    config.update({"copy_dim": int(dim), "copy_start": float(start)})
+    torch.manual_seed(seed)
+    new = _fresh(config)
+    old = ckpt["model_state_dict"]
+    for key in new:
+        if not key.startswith("copy."):
+            new[key] = old[key].clone().to(new[key].dtype)
+    out = _note(ckpt, f"add_copy: D={dim}, gate starts at sigmoid({start})")
     out.update({"config": config, "model_state_dict": new})
     return out
 
@@ -120,6 +187,18 @@ def apply(ckpt: dict, op: dict, max_parameters: int | None = None, seed: int = 0
     kind = op.get("op")
     if kind == "add_layer":
         new = add_layer(ckpt, op.get("position"), seed, op.get("kind"))
+    elif kind == "add_retrieval":
+        new = add_retrieval(ckpt, int(op.get("layer", 2)), int(op.get("dim", 256)), int(op.get("wv", 4)), seed)
+        if new is None:
+            return None
+    elif kind == "widen_query":
+        new = widen_query(ckpt, int(op.get("qwin", 6)), float(op.get("start", -30.0)))
+        if new is None:
+            return None
+    elif kind == "add_copy":
+        new = add_copy(ckpt, int(op.get("dim", 128)), float(op.get("start", -6.0)), seed)
+        if new is None:
+            return None
     elif kind == "kernel":
         if is_gen8(ckpt["config"]):
             return None                                          # not defined for generation 8 yet

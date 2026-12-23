@@ -1,0 +1,2544 @@
+From 9d478f6d664058f8a1516ee8c12f838976fe3923 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 4 Oct 2026 15:13:44 +0200
+Subject: [PATCH] Director and judge: NOVA runs its own improvement loop
+ (recipes chosen by what produced champions, challenger judged on held-out
+ text with a vault check, accepted ones released automatically, next
+ generation when learning stalls, resumes after a restart, Slovak report).
+ Teacher corpus: language filter and topics the teacher invents itself
+
+---
+ evo/engine/director.py         | 660 +++++++++++++++++++++++++++++++++
+ evo/engine/judge.py            | 171 +++++++++
+ evo/learning/teacher_corpus.py |  78 +++-
+ tests/test_director.py         | 245 ++++++++++++
+ tests/test_teacher_corpus.py   |  35 ++
+ 5 files changed, 1184 insertions(+), 5 deletions(-)
+ create mode 100644 evo/engine/director.py
+ create mode 100644 evo/engine/judge.py
+ create mode 100644 tests/test_director.py
+
+diff --git a/evo/engine/director.py b/evo/engine/director.py
+new file mode 100644
+index 0000000..14f38b3
+--- /dev/null
++++ b/evo/engine/director.py
+@@ -0,0 +1,660 @@
++"""
++The director: NOVA runs its own improvement loop, day after day, without anybody queueing jobs.
++
++    python -m evo.engine.director                 # runs until evo/director/STOP exists
++    python -m evo.engine.director --smoke         # one tiny attempt end to end (nothing is released)
++
++One cycle:
++    1. pick a way to learn (recipe) - the ones that produced accepted champions are tried more often
++    2. train a challenger from the current champion (the champion itself is never modified)
++    3. the judge compares challenger and champion on text nobody trained on (evo.engine.judge)
++    4. accepted -> frozen as the next release (backup, git tag), it becomes the champion
++       rejected -> thrown away
++    5. report for the Creator (Slovak) in evo/director/report.txt and in the agent outbox
++While the GPU trains, the CPU works on the side: a teacher writes texts for the weakest language, or the
++next part of clean web text is fetched.
++
++When PLATEAU attempts in a row are rejected, the champion has taken what this size and data can give:
++the director starts the next generation - a bigger model trained from scratch (in resumable segments) -
++and makes it the champion if the judge says it is better.
++
++Robust by construction:
++  * the whole state is in evo/director/state.json and is written after every step; after a restart of the
++    server the loop simply continues (an attempt that was cut off counts as failed)
++  * a recipe that fails twice in a row rests for a day
++  * the GPU is never taken from somebody else: if another job holds it, the director waits
++  * evo/director/STOP ends the loop after the running step; the Creator's word stands above it
++"""
++
++from __future__ import annotations
++
++import argparse
++import json
++import math
++import os
++import re
++import signal
++import subprocess
++import sys
++import time
++from pathlib import Path
++from typing import Any, Callable
++
++DIR = Path("evo/director")
++STATE, LOG, STOP, REPORT = DIR / "state.json", DIR / "log.jsonl", DIR / "STOP", DIR / "report.txt"
++OUTBOX = Path.home() / "nova-agent" / "outbox"
++PY = sys.executable
++
++PLATEAU = 8            # rejected attempts in a row before the next generation is started
++COOLDOWN_H = 24.0      # a recipe that failed twice in a row rests this long
++DISCOUNT = 0.93
++GPU_BUSY_MB = 1500     # more than this in use by somebody else -> wait
++SIDE_RAM_GB = 24       # free RAM a teacher on the CPU needs next to a training run
++TEACHER = "Qwen3.6-35B-A3B"
++
++TRAIN_COMMON = ["--no-activate", "--batch-size", "64", "--warmup", "100", "--eval-every", "2000", "--patience", "99",
++                "--extra-dirs", "data/teacher_v1,data/web_v1", "--bulk-dir", "data/bulk_v1"]
++
++# Ways to learn. WEAK is replaced by the weakest natural language of the champion.
++RECIPES: dict[str, dict[str, Any]] = {
++    "gentle": {"steps": 6000, "flags": {"--lr": "2e-5", "--bulk-frac": "0.95", "--code-frac": "0.03"}},
++    "fresh-web": {"steps": 8000, "flags": {"--lr": "5e-5", "--bulk-frac": "0.97", "--code-frac": "0.02"}},
++    "weak-language": {"steps": 6000, "flags": {"--lr": "3e-5", "--bulk-frac": "0.9", "--code-frac": "0.03",
++                                               "--boost-lang": "WEAK", "--boost-frac": "0.5"}},
++    "teachers": {"steps": 3000, "flags": {"--lr": "3e-5", "--bulk-frac": "0.6", "--code-frac": "0.03",
++                                          "--focus": "teacher", "--focus-frac": "0.5"}},
++    "code": {"steps": 5000, "flags": {"--lr": "3e-5", "--bulk-frac": "0.8", "--code-frac": "0.25"}},
++    "collective": {"collective": True, "rounds": 2, "steps": 3000},
++}
++
++# Next generations (bigger cores), tried in this order when the champion stops improving.
++LADDER = [{"line": "NOVA-53M", "override": {"d_model": 896, "d_state": 896, "num_layers": 12}, "steps": 300000}]
++
++
++# ------------------------------------------------------------------ state
++
++def new_state(champion: str, name: str) -> dict:
++    return {"champion": {"name": name, "checkpoint": champion}, "started": time.time(), "attempts": 0, "accepted": 0,
++            "rejected_in_a_row": 0, "recipes": {}, "history": [], "releases": [name], "grow": None, "grown": [],
++            "current": None, "seed": 7000, "interventions": []}
++
++
++def load_state(path: Path | None = None) -> dict | None:
++    path = path or STATE
++    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
++
++
++def save_state(state: dict, path: Path | None = None) -> None:
++    path = path or STATE
++    path.parent.mkdir(parents=True, exist_ok=True)
++    tmp = path.with_suffix(".tmp")
++    tmp.write_text(json.dumps(state, indent=1, ensure_ascii=False), encoding="utf-8")
++    tmp.replace(path)
++
++
++def log_event(rec: dict, path: Path | None = None) -> None:
++    path = path or LOG
++    path.parent.mkdir(parents=True, exist_ok=True)
++    with path.open("a", encoding="utf-8") as f:
++        f.write(json.dumps({"time": time.time(), "date": time.strftime("%Y-%m-%d %H:%M"), **rec}, ensure_ascii=False) + "\n")
++
++
++def next_release_name(name: str) -> str:
++    m = re.match(r"^(.*)-v(\d+)$", name)
++    return f"{m.group(1)}-v{int(m.group(2)) + 1}" if m else f"{name}-v2"
++
++
++def free_release_name(name: str, exists: Callable[[str], bool] | None = None) -> str:
++    """Next version of `name` that has no release folder yet (a release is never overwritten)."""
++    exists = exists or (lambda n: (Path("evo/releases") / n).exists())
++    new = next_release_name(name)
++    while exists(new):
++        new = next_release_name(new)
++    return new
++
++
++# ------------------------------------------------------------------ choosing
++
++def recipe_stats(state: dict, name: str) -> dict:
++    return state["recipes"].setdefault(name, {"runs": 0.0, "gain": 0.0, "fails": 0, "rest_until": 0.0})
++
++
++def available(state: dict, now: float | None = None, recipes: dict | None = None) -> list[str]:
++    now = time.time() if now is None else now
++    return [n for n in (recipes or RECIPES) if recipe_stats(state, n)["rest_until"] <= now]
++
++
++def choose(state: dict, now: float | None = None, recipes: dict | None = None, exploration: float = 0.5) -> str | None:
++    """Discounted UCB over the recipes: what produced champions is used more, everything is retried sometimes."""
++    names = available(state, now, recipes)
++    if not names:
++        return None
++    for n in names:
++        if recipe_stats(state, n)["runs"] < 0.2:
++            return n
++    total = sum(recipe_stats(state, n)["runs"] for n in names) + 1
++    last = [h["recipe"] for h in state["history"][-2:]]
++
++    def ucb(n: str) -> float:
++        s = recipe_stats(state, n)
++        return s["gain"] / s["runs"] + exploration * math.sqrt(math.log(total + 1) / s["runs"]) - (0.5 if last.count(n) == 2 else 0)
++
++    return max(names, key=ucb)
++
++
++def record(state: dict, name: str, gain: float, failed: bool, now: float | None = None) -> None:
++    now = time.time() if now is None else now
++    for s in state["recipes"].values():
++        s["runs"] *= DISCOUNT
++        s["gain"] *= DISCOUNT
++    s = recipe_stats(state, name)
++    if failed:
++        s["fails"] += 1
++        if s["fails"] >= 2:
++            s["rest_until"], s["fails"] = now + COOLDOWN_H * 3600, 0
++    else:
++        s["fails"] = 0
++        s["runs"] += 1
++        s["gain"] += max(0.0, gain)
++
++
++def weakest_language(scores: dict | None) -> str:
++    """Natural language with the highest held-out web loss (the champion's weakest side)."""
++    lang = (scores or {}).get("web_by_language") or {}
++    return max(lang, key=lang.get) if lang else "en"
++
++
++# ------------------------------------------------------------------ the outside world (replaced in tests)
++
++class World:
++    """Everything the director does outside its own state. Tests use a fake one."""
++
++    def __init__(self, dataset: Path, web_dir: Path = Path("data/bulk_val_v1")) -> None:
++        self.dataset, self.web_dir = dataset, web_dir
++        self.child: subprocess.Popen | None = None
++        self.side: subprocess.Popen | None = None
++
++    # --- processes
++    def run(self, cmd: list[str], timeout_h: float, nice: int = 0) -> tuple[int | str, str]:
++        full = (["nice", "-n", str(nice)] if nice else []) + cmd
++        out = DIR / "last_run.out"
++        with out.open("w") as f:
++            self.child = subprocess.Popen(full, stdout=f, stderr=subprocess.STDOUT, text=True)
++            try:
++                rc: int | str = self.child.wait(timeout=timeout_h * 3600)
++            except subprocess.TimeoutExpired:
++                self.child.terminate()
++                try:
++                    self.child.wait(timeout=60)
++                except subprocess.TimeoutExpired:
++                    self.child.kill()
++                rc = "timeout"
++            finally:
++                self.child = None
++        text = out.read_text(errors="replace")
++        return rc, text[-3000:]
++
++    def start_side(self, cmd: list[str]) -> None:
++        if self.side is None or self.side.poll() is not None:
++            self.side = subprocess.Popen(["nice", "-n", "19"] + cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
++
++    def wait_side(self, timeout_s: float = 2400) -> None:
++        if self.side is not None and self.side.poll() is None:
++            try:
++                self.side.wait(timeout=timeout_s)
++            except subprocess.TimeoutExpired:
++                self.side.terminate()
++        self.side = None
++
++    def stop_children(self) -> None:
++        for p in (self.child, self.side):
++            if p is not None and p.poll() is None:
++                p.terminate()
++
++    # --- machine
++    def gpu_used_mb(self) -> int:
++        try:
++            out = subprocess.run(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
++                                 capture_output=True, text=True, timeout=30).stdout
++            return int(out.strip().splitlines()[0])
++        except Exception:
++            return 0
++
++    def free_ram_gb(self) -> float:
++        try:
++            for line in Path("/proc/meminfo").read_text().splitlines():
++                if line.startswith("MemAvailable"):
++                    return int(line.split()[1]) / 1e6
++        except Exception:
++            pass
++        return 0.0
++
++    def unload_teachers(self) -> None:
++        try:
++            from nova.gpu_guard import loaded_models, unload
++
++            for m in loaded_models():
++                unload(m)
++        except Exception:
++            pass
++
++    def sleep(self, seconds: float) -> None:
++        time.sleep(seconds)
++
++    # --- judging and releasing
++    def scores(self, checkpoint: str) -> dict:
++        """Numbers for the report and for choosing the weak language."""
++        from evo.engine import judge
++
++        sets = judge.held_out_sets(self.dataset, self.web_dir)
++        s = judge.score(checkpoint, sets, str(self.dataset / "tokenizer.json"))
++        out = {k: round(float(v.mean()), 4) for k, v in s["seq"].items()}
++        web = s["seq"].get("web")
++        if web is not None and len(web) % 4 == 0:
++            n = len(web) // 4
++            out["web_by_language"] = {l: round(float(web[i * n:(i + 1) * n].mean()), 4) for i, l in enumerate(("sk", "cs", "pl", "en"))}
++        out.update({"code": len(s["code"] or []), "creator": s["creator"]})
++        return out
++
++    def judge(self, champion: str, challenger: str) -> dict:
++        from evo.engine import judge
++
++        return judge.judge(champion, challenger, self.dataset, self.web_dir)
++
++    def release_name(self, champion_name: str) -> str:
++        return free_release_name(champion_name)
++
++    def release(self, name: str, checkpoint: str) -> str | None:
++        """Freeze the accepted challenger; returns the released full-precision weights (or None)."""
++        rc, tail = self.run([PY, "-m", "evo.engine.release", "--name", name, "--candidates", checkpoint, "--only-candidates",
++                             "--web-val-dir", str(self.web_dir)], timeout_h=0.5)
++        out = Path("evo/releases") / name / "nova_model_fp32.pt"
++        if rc != 0 or not out.exists():
++            log_event({"event": "release_failed", "name": name, "rc": rc, "tail": tail[-400:]})
++            return None
++        rel = out.parent
++        small = [str(rel / f) for f in ("MODEL.json", "SHA256SUMS", "tokenizer.json", "blocks_scan.py", "model_scan.py", "config.py")]
++        if (rel / "nova_model.pt").stat().st_size < 95e6:        # GitHub refuses files of 100 MB and more
++            small.append(str(rel / "nova_model.pt"))
++        env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
++        subprocess.run(["git", "add", "-f"] + [f for f in small if Path(f).exists()], env=env)
++        subprocess.run(["git", "add", "-f", str(STATE), str(LOG), str(REPORT)], env=env, capture_output=True)
++        subprocess.run(["git", "commit", "-qm", f"Director: release {name} (accepted by the judge)"], env=env)
++        subprocess.run(["git", "tag", "-a", name.lower(), "-m", f"{name}: released by the director"], env=env, capture_output=True)
++        subprocess.run(["git", "push", "-q", "origin", "master"], env=env, capture_output=True, timeout=600)
++        subprocess.run(["git", "push", "-q", "origin", name.lower()], env=env, capture_output=True, timeout=600)
++        tar = Path.home() / "nova-evo-backups" / "releases" / f"{name}.tar.gz"
++        if tar.exists() and OUTBOX.exists():                      # a copy for the Creator's PC, offered for 20 minutes
++            dst = OUTBOX / f"release-{name}.tar.gz"
++            subprocess.run(["cp", str(tar), str(dst)])
++            subprocess.Popen(["bash", "-c", f"sleep 1200; rm -f '{dst}'"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
++        return str(out)
++
++
++# ------------------------------------------------------------------ one attempt
++
++def train_command(recipe: dict, champion: str, out: Path, seed: int, weak: str, steps: int | None = None) -> list[str]:
++    n = steps or recipe["steps"]
++    cmd = [PY, "-m", "evo.engine.long_train", "--init", champion, "--out-checkpoint", str(out), "--steps", str(n),
++           "--seed", str(seed), "--max-hours", str(round(n / 9000 + 0.3, 2))] + TRAIN_COMMON
++    for k, v in recipe["flags"].items():
++        cmd += [k, weak if v == "WEAK" else v]
++    return cmd
++
++
++def collective_challenger(run_dir: Path, base: str) -> str | None:
++    """The core the nodes adopted (None if they kept the base)."""
++    f = run_dir / "report.json"
++    if not f.exists():
++        return None
++    bases = [r.get("base") for r in json.loads(f.read_text()).get("node_reports", {}).values() if r.get("base")]
++    core = max(set(bases), key=bases.count) if bases else None
++    return core if core and core != base and Path(core).exists() else None
++
++
++def side_command(state: dict, world: World) -> list[str] | None:
++    """CPU work next to a training run: teacher texts for the weak language, else the next web batch."""
++    weak = weakest_language(state["champion"].get("scores"))
++    if world.free_ram_gb() >= SIDE_RAM_GB:
++        state["seed"] += 1
++        return [PY, "-m", "evo.learning.teacher_corpus", "--teachers", TEACHER, "--per-task", "4", "--max-minutes", "25",
++                "--seed", str(state["seed"]), "--langs", f"{weak},py,rs", "--new-topics", "12"]
++    return [PY, "-m", "evo.corpus.bulk_web", "--mchars", "sk=40,cs=25,pl=25,en=40", "--max-gb", "24"]
++
++
++def attempt(state: dict, world: World, name: str, smoke: bool = False, recipes: dict | None = None) -> dict:
++    """Train one challenger with recipe `name`, judge it, release it if accepted."""
++    recipe = (recipes or RECIPES)[name]
++    champ = state["champion"]
++    state["seed"] += 1
++    n = state["attempts"] + 1
++    out = DIR / "challengers" / f"attempt-{n}.pt"
++    out.parent.mkdir(parents=True, exist_ok=True)
++    weak = weakest_language(champ.get("scores"))
++    rec: dict[str, Any] = {"attempt": n, "recipe": name, "champion": champ["name"], "date": time.strftime("%Y-%m-%d %H:%M")}
++    state["current"] = {"what": "attempt", "recipe": name, "since": time.time()}
++    save_state(state)
++    t0 = time.time()
++    challenger: str | None = None
++    if recipe.get("collective"):
++        world.wait_side()
++        world.unload_teachers()
++        run = f"director-{n}"
++        rc, tail = world.run([PY, "-m", "evo.collective.collective_v2", "--name", run, "--base", champ["checkpoint"], "--steps",
++                              str(30 if smoke else recipe["steps"]), "--rounds", str(1 if smoke else recipe["rounds"]),
++                              "--core-candidates", "[]", "--baseline-rounds", "0", "--max-hours", "5"], timeout_h=6)
++        subprocess.run(["pkill", "-f", "evo.collective.agent"], capture_output=True)
++        run_dir = Path("evo/collective/runs") / run
++        challenger = collective_challenger(run_dir, champ["checkpoint"]) if rc == 0 else None
++        rec["note"] = "the nodes kept the base" if rc == 0 and challenger is None else ""
++    else:
++        if not smoke:
++            side = side_command(state, world)
++            if side:
++                world.start_side(side)
++        rc, tail = world.run(train_command(recipe, champ["checkpoint"], out, state["seed"], weak, 30 if smoke else None),
++                             timeout_h=recipe["steps"] / 9000 + 0.8)
++        challenger = str(out) if rc == 0 and out.exists() else None
++    rec.update({"rc": rc, "hours": round((time.time() - t0) / 3600, 2), "weak": weak})
++    failed = rc != 0
++    gain = 0.0
++    if challenger:
++        try:
++            v = world.judge(champ["checkpoint"], challenger)
++            rec["verdict"] = {k: v[k] for k in ("accept", "reasons", "decision", "vault", "code", "creator") if k in v}
++            rec["sets"] = {k: [s["before"], s["after"], s["percent"]] for k, s in v["sets"].items()}
++            gain = v["decision"]["gain_percent"] if v["accept"] else 0.0
++            if v["accept"] and not smoke:
++                new = world.release_name(champ["name"])
++                released = world.release(new, challenger)
++                if released:
++                    state["champion"] = {"name": new, "checkpoint": released, "since": time.time()}
++                    state["releases"].append(new)
++                    state["accepted"] += 1
++                    rec["released"] = new
++                else:
++                    rec["note"] = "accepted, but the release failed"
++                    failed = True
++        except Exception as exc:  # a broken judge must never promote anything
++            rec["error"] = f"{type(exc).__name__}: {exc}"[:400]
++            failed = True
++    elif failed:
++        rec["tail"] = tail[-500:]
++    if challenger and Path(challenger).exists() and str(Path(challenger).parent) == str(out.parent):
++        Path(challenger).unlink(missing_ok=True)       # released weights live in evo/releases; challengers are thrown away
++    if recipe.get("collective"):
++        for f in (Path("evo/collective/runs") / f"director-{n}").glob("*.pt"):
++            f.unlink(missing_ok=True)
++    state["attempts"] = n
++    record(state, name, gain, failed)
++    if rec.get("released"):
++        state["rejected_in_a_row"] = 0
++    elif not failed:
++        state["rejected_in_a_row"] += 1
++    state["history"] = (state["history"] + [rec])[-200:]
++    state["current"] = None
++    save_state(state)
++    log_event({"event": "attempt", **rec})
++    return rec
++
++
++def challenge(state: dict, world: World, checkpoint: str, label: str = "external") -> dict:
++    """A model made elsewhere (a collective core, a confirmed new core) asks for the title: the judge decides."""
++    champ = state["champion"]
++    rec: dict[str, Any] = {"attempt": state["attempts"], "recipe": label, "champion": champ["name"],
++                           "date": time.strftime("%Y-%m-%d %H:%M"), "rc": 0, "challenger": checkpoint}
++    try:
++        v = world.judge(champ["checkpoint"], checkpoint)
++        rec["verdict"] = {k: v[k] for k in ("accept", "reasons", "decision", "vault", "code", "creator") if k in v}
++        rec["sets"] = {k: [s["before"], s["after"], s["percent"]] for k, s in v["sets"].items()}
++        if v["accept"]:
++            new = world.release_name(champ["name"])
++            released = world.release(new, checkpoint)
++            if released:
++                state["champion"] = {"name": new, "checkpoint": released, "since": time.time()}
++                state["releases"].append(new)
++                state["accepted"] += 1
++                state["rejected_in_a_row"] = 0
++                rec["released"] = new
++    except Exception as exc:
++        rec["error"] = f"{type(exc).__name__}: {exc}"[:400]
++    state["history"] = (state["history"] + [rec])[-200:]
++    save_state(state)
++    log_event({"event": "challenge", **rec})
++    return rec
++
++
++# ------------------------------------------------------------------ next generation
++
++def grow_step(state: dict, world: World, hours: float = 3.0, ladder: list[dict] | None = None) -> dict | None:
++    """Train the next (bigger) generation for one segment; when it is finished, let the judge decide."""
++    ladder = LADDER if ladder is None else ladder
++    g = state.get("grow")
++    if g is None:
++        nxt = next((s for s in ladder if s["line"] not in state["grown"]), None)
++        if nxt is None:
++            return None
++        g = state["grow"] = {**nxt, "since": time.time(), "segments": 0}
++        log_event({"event": "grow_start", "line": g["line"], "override": g["override"]})
++    state["current"] = {"what": "grow", "line": g["line"], "since": time.time()}
++    save_state(state)
++    side = side_command(state, world)
++    if side:
++        world.start_side(side)
++    rc, tail = world.run([PY, "-m", "evo.engine.train_line", "--name", g["line"], "--config-override", json.dumps(g["override"]),
++                          "--total-steps", str(g["steps"]), "--max-hours", str(hours), "--bulk-frac", "0.95", "--code-frac", "0.03",
++                          "--val-extra-dir", str(world.web_dir)], timeout_h=hours + 1.0)
++    g["segments"] += 1
++    st_file = Path("evo/lines") / g["line"] / "state.json"
++    line = json.loads(st_file.read_text()) if st_file.exists() else {}
++    g.update({"steps_done": line.get("steps_done", 0), "best_val": line.get("best_val"), "last_rc": rc})
++    rec: dict[str, Any] = {"event": "grow_segment", "line": g["line"], "rc": rc, "steps_done": g["steps_done"], "best_val": g["best_val"]}
++    if rc != 0:
++        g["fails"] = g.get("fails", 0) + 1
++        rec["tail"] = tail[-400:]
++        if g["fails"] >= 3:                                   # this size does not run here: give it up
++            state["grown"].append(g["line"])
++            state["grow"] = None
++            rec["given_up"] = True
++    else:
++        g["fails"] = 0
++    if line.get("finished") and line.get("best_checkpoint") and state.get("grow"):
++        champ = state["champion"]
++        try:
++            v = world.judge(champ["checkpoint"], line["best_checkpoint"])
++            rec["verdict"] = {k: v[k] for k in ("accept", "reasons", "decision", "vault", "code", "creator") if k in v}
++            if v["accept"]:
++                name = f"{g['line']}-v1"
++                released = world.release(name, line["best_checkpoint"])
++                if released:
++                    state["champion"] = {"name": name, "checkpoint": released, "since": time.time()}
++                    state["releases"].append(name)
++                    state["accepted"] += 1
++                    state["rejected_in_a_row"] = 0
++                    rec["released"] = name
++        except Exception as exc:
++            rec["error"] = f"{type(exc).__name__}: {exc}"[:400]
++        state["grown"].append(g["line"])
++        state["grow"] = None
++        if not rec.get("released"):
++            state["rejected_in_a_row"] = 0                     # the champion stays; go back to learning attempts
++    state["current"] = None
++    save_state(state)
++    log_event(rec)
++    return rec
++
++
++# ------------------------------------------------------------------ report (for the Creator, in Slovak)
++
++def report(state: dict, now: float | None = None) -> str:
++    now = time.time() if now is None else now
++    c = state["champion"]
++    s = c.get("scores") or {}
++    days = (now - state["started"]) / 86400
++    L = [f"NOVA: hlásenie riaditeľa ({time.strftime('%Y-%m-%d %H:%M', time.localtime(now))})", "",
++         f"Súčasný model (šampión): {c['name']}",
++         f"Riaditeľ beží {days:.1f} dňa; bez zásahu zvonka {(now - (state['interventions'][-1]['time'] if state['interventions'] else state['started'])) / 86400:.1f} dňa "
++         f"(zásahov spolu: {len(state['interventions'])})",
++         f"Pokusy o zlepšenie: {state['attempts']}, prijaté: {state['accepted']}, odmietnuté za sebou: {state['rejected_in_a_row']} (pri {PLATEAU} sa začne väčšia generácia)",
++         f"Vydania: {', '.join(state['releases'])}"]
++    if s:
++        L.append(f"Strata na odloženom texte: dataset {s.get('dataset')}, web {s.get('web')}; programovanie {s.get('code')}/79; "
++                 f"pozná tvorcu: {'áno' if s.get('creator', -9) >= -0.7 else 'NIE'}")
++        if s.get("web_by_language"):
++            L.append("Web po jazykoch: " + ", ".join(f"{k} {v}" for k, v in s["web_by_language"].items())
++                     + f" (najslabší: {weakest_language(s)})")
++    g = state.get("grow")
++    if g:
++        L.append(f"Nová generácia {g['line']}: {g.get('steps_done', 0)} z {g['steps']} krokov, najlepšia strata {g.get('best_val')}")
++    cur = state.get("current")
++    if cur:
++        L.append(f"Práve beží: {cur.get('what')} {cur.get('recipe') or cur.get('line') or ''}")
++    L += ["", "Posledné pokusy:"]
++    for h in state["history"][-8:]:
++        v = h.get("verdict") or {}
++        if h.get("released"):
++            res = f"PRIJATÉ, vydané ako {h['released']} (zisk {v.get('decision', {}).get('gain_percent')} %)"
++        elif v:
++            res = f"odmietnuté (zisk {v.get('decision', {}).get('gain_percent')} %): " + "; ".join(v.get("reasons", []))[:140]
++        else:
++            res = f"zlyhalo (rc {h.get('rc')}) {h.get('note', '')}"
++        L.append(f"  {h['date']}  {h['recipe']:<14} {res}")
++    rest = [n for n, r in state["recipes"].items() if r.get("rest_until", 0) > now]
++    if rest:
++        L.append("Recepty, ktoré oddychujú po dvoch zlyhaniach: " + ", ".join(rest))
++    return "\n".join(L) + "\n"
++
++
++def write_report(state: dict) -> None:
++    txt = report(state)
++    REPORT.parent.mkdir(parents=True, exist_ok=True)
++    REPORT.write_text(txt, encoding="utf-8")
++    if OUTBOX.exists():
++        (OUTBOX / "nova-hlasenie.txt").write_text(txt, encoding="utf-8")
++
++
++# ------------------------------------------------------------------ the loop
++
++def recover(state: dict) -> None:
++    """After a restart: an activity that was cut off counts as a failure of its recipe."""
++    cur = state.get("current")
++    if cur:
++        if cur.get("what") == "attempt":
++            record(state, cur["recipe"], 0.0, failed=True)
++        log_event({"event": "recovered", "was": cur})
++        state["current"] = None
++    for f in (DIR / "challengers").glob("*.pt") if (DIR / "challengers").exists() else []:
++        f.unlink(missing_ok=True)
++
++
++def gpu_is_free(world: World) -> bool:
++    if world.gpu_used_mb() <= GPU_BUSY_MB:
++        return True
++    world.unload_teachers()          # a teacher model on the GPU is ours to move; anything else is not
++    world.sleep(20)
++    return world.gpu_used_mb() <= GPU_BUSY_MB
++
++
++def cycle(state: dict, world: World, recipes: dict | None = None) -> str:
++    """One step of the loop. Returns what happened (for the log and the tests)."""
++    if not gpu_is_free(world):
++        return "gpu_busy"
++    if "scores" not in state["champion"]:
++        state["champion"]["scores"] = world.scores(state["champion"]["checkpoint"])
++        save_state(state)
++    if state.get("grow") or state["rejected_in_a_row"] >= PLATEAU:
++        rec = grow_step(state, world)
++        if rec is not None:
++            return "grow"
++        state["rejected_in_a_row"] = 0     # nothing bigger left to try: keep learning
++    name = choose(state, recipes=recipes)
++    if name is None:
++        return "all_recipes_resting"
++    attempt(state, world, name, recipes=recipes)
++    return f"attempt:{name}"
++
++
++def main(argv: list[str] | None = None) -> int:
++    ap = argparse.ArgumentParser(description=__doc__)
++    ap.add_argument("--champion", default="", help="first champion (a released nova_model_fp32.pt); only used when there is no state yet")
++    ap.add_argument("--name", default="", help="its release name, e.g. NOVA-24M-v1")
++    ap.add_argument("--smoke", action="store_true", help="one tiny attempt end to end; nothing is released, no state is kept")
++    ap.add_argument("--max-cycles", type=int, default=0)
++    ap.add_argument("--challenge", default="", help="comma list of checkpoints the judge compares with the champion before the loop starts")
++    ap.add_argument("--intervention", default="", help="note that somebody had to step in (resets the days-without-help counter)")
++    args = ap.parse_args(argv)
++    if args.intervention:
++        st = load_state()
++        if st is None:
++            print("no state yet")
++            return 2
++        st["interventions"].append({"time": time.time(), "date": time.strftime("%Y-%m-%d %H:%M"), "note": args.intervention})
++        save_state(st)
++        log_event({"event": "intervention", "note": args.intervention})
++        return 0
++
++    dataset = Path(json.loads(Path("evo/engine/evo_state.json").read_text(encoding="utf-8"))["best_known"]["dataset"])
++    world = World(dataset)
++    DIR.mkdir(parents=True, exist_ok=True)
++
++    if args.smoke:
++        state = new_state(args.champion, args.name or "SMOKE-v1")
++        global STATE, LOG
++        STATE, LOG = DIR / "smoke_state.json", DIR / "smoke_log.jsonl"
++        state["champion"]["scores"] = world.scores(args.champion)
++        print("champion:", json.dumps(state["champion"]["scores"]))
++        rec = attempt(state, world, "gentle", smoke=True)
++        print(json.dumps(rec, ensure_ascii=False))
++        print(report(state))
++        ok = rec.get("rc") == 0 and "verdict" in rec
++        print("SMOKE OK" if ok else "SMOKE FAILED")
++        return 0 if ok else 1
++
++    import fcntl
++
++    lock = (DIR / "lock").open("w")
++    try:
++        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
++    except OSError:
++        print("the director is already running")
++        return 0
++    state = load_state()
++    if state is None:
++        if not args.champion or not Path(args.champion).exists():
++            print("no state yet: give the first champion with --champion and --name")
++            return 2
++        state = new_state(args.champion, args.name or Path(args.champion).parent.name)
++        log_event({"event": "start", "champion": state["champion"]})
++    recover(state)
++    save_state(state)
++
++    def stop_now(*_):
++        world.stop_children()
++        state["current"] = None          # stopped on purpose: nobody is to blame
++        save_state(state)
++        log_event({"event": "stopped_by_signal"})
++        sys.exit(0)
++
++    signal.signal(signal.SIGTERM, stop_now)
++    for ck in [c for c in args.challenge.split(",") if c]:
++        if Path(ck).exists() and gpu_is_free(world):
++            rec = challenge(state, world, ck)
++            print(f"challenge {ck}: {'released as ' + rec['released'] if rec.get('released') else 'rejected'}", flush=True)
++
++    cycles = 0
++    while not STOP.exists():
++        what = cycle(state, world)
++        write_report(state)
++        print(f"{time.strftime('%Y-%m-%d %H:%M')} {what}", flush=True)
++        if what in ("gpu_busy", "all_recipes_resting"):
++            world.sleep(300)
++        cycles += 1
++        if args.max_cycles and cycles >= args.max_cycles:
++            break
++    world.wait_side(60)
++    log_event({"event": "stopped"})
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/evo/engine/judge.py b/evo/engine/judge.py
+new file mode 100644
+index 0000000..4238f4e
+--- /dev/null
++++ b/evo/engine/judge.py
+@@ -0,0 +1,171 @@
++"""
++The judge: is a challenger really better than the champion?
++
++Every decision the director makes on its own goes through here. A challenger replaces the champion only if
++
++  * the mean loss on the two decision sets (held-out dataset text + held-out web text) improves by at
++    least MIN_GAIN_PCT, with the whole 95 % bootstrap interval below zero,
++  * no single decision set gets worse by more than MAX_SET_DECLINE_PCT,
++  * the vault (a second pair of held-out sets that never steer training choices) does not get worse,
++  * the code exam does not lose more than MAX_CODE_LOSS tasks,
++  * it still knows its Creator.
++
++The vault is there because the director asks this question many times a day: a challenger that only
++fits the decision sets by luck fails on text that was never used to choose anything.
++
++    python -m evo.engine.judge --champion a.pt --challenger b.pt
++"""
++
++from __future__ import annotations
++
++import argparse
++import hashlib
++import json
++from pathlib import Path
++from typing import Any
++
++import numpy as np
++
++MIN_GAIN_PCT = 0.3
++MAX_SET_DECLINE_PCT = 0.3
++MAX_CODE_LOSS = 2
++CREATOR_MIN = -0.7
++CACHE = Path("evo/director/scores")
++DECISION, VAULT = ("dataset", "web"), ("dataset_vault", "web_vault")
++
++
++def held_out_sets(dataset: Path, web_dir: Path, per_lang: int = 400) -> dict[str, np.ndarray]:
++    """Decision sets and vault sets: text no training run has seen."""
++    from evo.collective import experiment as ex
++    from evo.engine.long_train import load_tokens
++
++    split = ex.split_validation(load_tokens(dataset / "val.txt"))
++    sets = {"dataset": split["eval"]}
++    if len(split["rest"]) >= 200:
++        sets["dataset_vault"] = split["rest"][:1600]
++    first, second = [], []
++    for name in ("sk", "cs", "pl", "en"):
++        files = sorted(web_dir.glob(f"{name}-*.npy")) if web_dir.exists() else []
++        if files:
++            rows = np.load(files[0], mmap_mode="r")
++            first.append(np.asarray(rows[:per_lang]))
++            if len(rows) >= 2 * per_lang:
++                second.append(np.asarray(rows[per_lang:2 * per_lang]))
++    if first:
++        sets["web"] = np.concatenate(first)
++    if second:
++        sets["web_vault"] = np.concatenate(second)
++    return sets
++
++
++def _key(path: Path) -> str:
++    st = path.stat()
++    return hashlib.sha256(f"{path.resolve()}|{st.st_size}|{int(st.st_mtime)}".encode()).hexdigest()[:20]
++
++
++def score(checkpoint: str | Path, sets: dict[str, np.ndarray], tokenizer: str, device: str = "auto",
++          with_code: bool = True, cache: Path | None = CACHE) -> dict[str, Any]:
++    """Per-sequence losses on every set, the solved exam tasks and the Creator check (cached per file)."""
++    import torch
++
++    from evo.collective.node import load_node
++    from evo.collective.stats import seq_loss, solved_tasks
++    from evo.learning.code_tasks import task_bank
++    from nova.generate import continuation_logprob
++
++    path = Path(checkpoint)
++    npz = None if cache is None else cache / f"{_key(path)}.npz"
++    if npz is not None and npz.exists():
++        data = dict(np.load(npz, allow_pickle=False))
++        meta = json.loads(str(data.pop("__meta__")))
++        if all(k in data and len(data[k]) == len(v) for k, v in sets.items()) and (not with_code or meta.get("code") is not None):
++            return {"seq": {k: data[k] for k in sets}, "code": meta.get("code"), "creator": meta["creator"]}
++    if device == "auto":
++        device = "cuda" if torch.cuda.is_available() else "cpu"
++    node = load_node(path.stem, str(path), tokenizer, "", device)
++    seq = {k: seq_loss(node, rows) for k, rows in sets.items()}
++    code = None
++    if with_code:
++        code = sorted(solved_tasks(node, [t.key for t in task_bank() if t.pool == "exam"]))
++    creator = round(float(continuation_logprob(node.model, node.tok, "Môj tvorca je", " roppik", "sk")), 3)
++    if npz is not None:
++        npz.parent.mkdir(parents=True, exist_ok=True)
++        np.savez_compressed(npz, __meta__=np.array(json.dumps({"code": code, "creator": creator, "file": str(path)})), **seq)
++    return {"seq": seq, "code": code, "creator": creator}
++
++
++def decide(champion: dict, challenger: dict) -> dict[str, Any]:
++    """The verdict. `champion` and `challenger` are results of score() on the same sets."""
++    from evo.collective.stats import paired_bootstrap, percent, verdict
++
++    out: dict[str, Any] = {"sets": {}, "reasons": []}
++    for name in champion["seq"]:
++        a, b = champion["seq"][name], challenger["seq"][name]
++        ci = paired_bootstrap(a, b, n=1000, seed=len(name))
++        out["sets"][name] = {"before": round(float(a.mean()), 4), "after": round(float(b.mean()), 4),
++                             "percent": percent(float(a.mean()), float(b.mean())), **ci, "verdict": verdict(ci)}
++    used = [n for n in DECISION if n in champion["seq"]]
++    a = np.concatenate([champion["seq"][n] for n in used])
++    b = np.concatenate([challenger["seq"][n] for n in used])
++    ci = paired_bootstrap(a, b)
++    gain = -percent(float(a.mean()), float(b.mean()))
++    out["decision"] = {"sets": used, "gain_percent": round(gain, 2), **ci, "verdict": verdict(ci)}
++    if not (gain >= MIN_GAIN_PCT and ci["hi"] < 0):
++        out["reasons"].append(f"gain {gain:+.2f} % on the decision sets is below {MIN_GAIN_PCT} % or not certain")
++    for n in used:
++        if out["sets"][n]["percent"] > MAX_SET_DECLINE_PCT:
++            out["reasons"].append(f"{n} got worse by {out['sets'][n]['percent']:.2f} %")
++    vault = [n for n in VAULT if n in champion["seq"]]
++    if vault:
++        va = np.concatenate([champion["seq"][n] for n in vault])
++        vb = np.concatenate([challenger["seq"][n] for n in vault])
++        vgain = -percent(float(va.mean()), float(vb.mean()))
++        out["vault"] = {"sets": vault, "gain_percent": round(vgain, 2)}
++        if vgain <= 0:
++            out["reasons"].append(f"the vault does not confirm it ({vgain:+.2f} %)")
++    if champion.get("code") is not None and challenger.get("code") is not None:
++        ca, cb = set(champion["code"]), set(challenger["code"])
++        out["code"] = {"before": len(ca), "after": len(cb), "gained": len(cb - ca), "lost": len(ca - cb)}
++        if len(cb) < len(ca) - MAX_CODE_LOSS:
++            out["reasons"].append(f"code exam fell from {len(ca)} to {len(cb)}")
++    out["creator"] = challenger["creator"]
++    if challenger["creator"] < CREATOR_MIN:
++        out["reasons"].append(f"does not know the Creator ({challenger['creator']})")
++    out["accept"] = not out["reasons"]
++    return out
++
++
++def judge(champion: str, challenger: str, dataset: Path, web_dir: Path = Path("data/bulk_val_v1"), device: str = "auto") -> dict:
++    sets = held_out_sets(dataset, web_dir)
++    tokenizer = str(dataset / "tokenizer.json")
++    return decide(score(champion, sets, tokenizer, device), score(challenger, sets, tokenizer, device, cache=None))
++
++
++def text(v: dict) -> str:
++    d = v["decision"]
++    L = [f"{'ACCEPTED' if v['accept'] else 'rejected'}: gain {d['gain_percent']:+.2f} % on {'+'.join(d['sets'])} "
++         f"[{d['lo']:+.4f}, {d['hi']:+.4f}]"]
++    for n, s in v["sets"].items():
++        L.append(f"  {n}: {s['before']} -> {s['after']} ({s['percent']:+.2f} %) {s['verdict']}")
++    if "code" in v:
++        c = v["code"]
++        L.append(f"  code exam: {c['before']} -> {c['after']} (+{c['gained']} -{c['lost']})   creator {v['creator']}")
++    L += [f"  reason: {r}" for r in v["reasons"]]
++    return "\n".join(L)
++
++
++def main(argv: list[str] | None = None) -> int:
++    ap = argparse.ArgumentParser(description=__doc__)
++    ap.add_argument("--champion", required=True)
++    ap.add_argument("--challenger", required=True)
++    ap.add_argument("--web-val-dir", default="data/bulk_val_v1")
++    args = ap.parse_args(argv)
++    dataset = Path(json.loads(Path("evo/engine/evo_state.json").read_text(encoding="utf-8"))["best_known"]["dataset"])
++    v = judge(args.champion, args.challenger, dataset, Path(args.web_val_dir))
++    print(text(v))
++    print(json.dumps(v))
++    return 0 if v["accept"] else 1
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/evo/learning/teacher_corpus.py b/evo/learning/teacher_corpus.py
+index 217b380..08aeec9 100644
+--- a/evo/learning/teacher_corpus.py
++++ b/evo/learning/teacher_corpus.py
+@@ -122,15 +122,73 @@ class Task:
+ 
+ # ------------------------------------------------------------------ planning
+ 
++TOPICS_FILE = OUT_DIR / "topics.json"
++TOPIC_PROMPT = {
++    "language": "Napíš {n} krátkych tém na vysvetlenie pre zvedavého človeka (príroda, veda, technika, dejiny, bežný život, "
++                "jazyk, zdravie, hospodárstvo). Každú tému na samostatný riadok, 3 až 8 slov, bez číslovania a bez ďalšieho textu. "
++                "Nesmú sa opakovať tieto: {known}",
++    "code": "Write {n} short programming task ideas for a beginner-to-intermediate programmer (strings, lists, numbers, "
++            "dictionaries, simple algorithms, small data structures). One task per line, 4 to 10 words, no numbering, "
++            "no other text. Do not repeat these: {known}",
++}
++
++
++def load_topics(path: Path | None = None) -> dict[str, list[str]]:
++    """Topics the teachers invented themselves (added to the built-in ones)."""
++    path = path or TOPICS_FILE
++    try:
++        data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
++    except json.JSONDecodeError:
++        data = {}
++    return {"language": list(data.get("language", [])), "code": list(data.get("code", []))}
++
++
++def parse_topics(answer: str, known: set[str], limit: int) -> list[str]:
++    out: list[str] = []
++    for line in strip_think(answer).splitlines():
++        t = re.sub(r"^[\s\-\*\d\.\)]+", "", line).strip().strip('"„“').rstrip(".")
++        if 8 <= len(t) <= 90 and 2 <= len(t.split()) <= 12 and t.lower() not in known and not REFUSAL.search(t):
++            out.append(t)
++            known.add(t.lower())
++        if len(out) >= limit:
++            break
++    return out
++
++
++def expand_topics(client, n: int, path: Path | None = None, log: Callable[[str], None] = print) -> dict[str, int]:
++    """Ask a teacher for new topics, so the corpus does not run dry. Returns how many were added per kind."""
++    path = path or TOPICS_FILE
++    topics = load_topics(path)
++    added = {}
++    for kind, builtin in (("language", TOPICS_LANGUAGE), ("code", TOPICS_CODE)):
++        known = {t.lower() for t in builtin + topics[kind]}
++        sample = "; ".join(sorted(known)[:25])
++        try:
++            answer = client.chat([{"role": "user", "content": TOPIC_PROMPT[kind].format(n=n, known=sample)}], max_tokens=1536)
++        except Exception as exc:
++            log(f"new topics ({kind}): {type(exc).__name__}: {exc}")
++            added[kind] = 0
++            continue
++        new = parse_topics(answer, known, n)
++        topics[kind] += new
++        added[kind] = len(new)
++    path.parent.mkdir(parents=True, exist_ok=True)
++    path.write_text(json.dumps(topics, indent=1, ensure_ascii=False), encoding="utf-8")
++    return added
++
++
+ def plan(
+     registry: TeacherRegistry,
+     per_task: int = 1,
+     seed: int = 7,
+     only: tuple[str, ...] | None = None,
++    langs: tuple[str, ...] | None = None,
+ ) -> list[Task]:
+     rng = random.Random(seed)
+     tasks: list[Task] = []
+-    topics_lang = list(TOPICS_LANGUAGE)
++    own = load_topics()
++    topics_lang = list(TOPICS_LANGUAGE) + [t for t in own["language"] if t not in TOPICS_LANGUAGE]
++    topics_code = list(TOPICS_CODE) + [t for t in own["code"] if t not in TOPICS_CODE]
+     # topics NOVA looked up on the web because of its own mistakes
+     for f in Path("data/web_v1").glob("*.jsonl") if Path("data/web_v1").exists() else []:
+         for line in f.read_text(encoding="utf-8").splitlines():
+@@ -145,13 +203,13 @@ def plan(
+             continue
+         if "language" in t.domains:
+             for lang in ("sk", "cs", "pl", "en"):
+-                if lang in t.languages:
++                if lang in t.languages and (not langs or lang in langs):
+                     for topic in rng.sample(topics_lang, min(per_task, len(topics_lang))):
+                         tasks.append(Task(t.name, "explain", lang, topic))
+         if "code" in t.domains:
+             for lang in ("py", "rs"):
+-                if lang in t.languages:
+-                    for topic in rng.sample(TOPICS_CODE, min(per_task, len(TOPICS_CODE))):
++                if lang in t.languages and (not langs or lang in langs):
++                    for topic in rng.sample(topics_code, min(per_task, len(topics_code))):
+                         tasks.append(Task(t.name, "code", lang, topic))
+     # grouped per teacher -> minimal model swaps on the router
+     return sorted(tasks, key=lambda x: (registry.teachers[x.teacher].priority, x.teacher))
+@@ -296,11 +354,21 @@ def main(argv: list[str] | None = None) -> int:
+                     help="comma list, or 'all' (default: small teachers only)")
+     ap.add_argument("--max-minutes", type=float, default=30.0)
+     ap.add_argument("--max-tokens", type=int, default=3072)
++    ap.add_argument("--langs", default="", help="only these languages, e.g. sk,py (default: all)")
++    ap.add_argument("--new-topics", type=int, default=0,
++                    help="first ask the (first) teacher for this many new topics of each kind")
+     args = ap.parse_args(argv)
+ 
+     registry = TeacherRegistry.load()
+     only = None if args.teachers == "all" else tuple(args.teachers.split(","))
+-    tasks = plan(registry, args.per_task, seed=args.seed, only=only)
++    if args.new_topics > 0 and not args.plan:
++        first = (only or tuple(t.name for t in registry.enabled()))[0]
++        try:
++            print("new topics:", expand_topics(TeacherClient(registry, first), args.new_topics))
++        except Exception as exc:
++            print(f"new topics skipped: {type(exc).__name__}: {exc}")
++    tasks = plan(registry, args.per_task, seed=args.seed, only=only,
++                 langs=tuple(x for x in args.langs.split(",") if x) or None)
+ 
+     summary = Counter((t.teacher, t.kind, t.lang) for t in tasks)
+     print(f"{len(tasks)} tasks, teachers in order: "
+diff --git a/tests/test_director.py b/tests/test_director.py
+new file mode 100644
+index 0000000..5a20f0d
+--- /dev/null
++++ b/tests/test_director.py
+@@ -0,0 +1,245 @@
++"""The director's loop and the judge's rule (no training, no GPU: the outside world is faked)."""
++
++import json
++from pathlib import Path
++
++import numpy as np
++import pytest
++
++from evo.engine import director as d
++from evo.engine import judge as j
++
++
++# ------------------------------------------------------------------ judge
++
++def scores(rng, means, code=40, creator=-0.01, n=800):
++    hard = {k: rng.normal(0, 0.4, size=n) for k in means}
++    return hard, {"seq": {k: (m + hard[k]).astype(np.float32) for k, m in means.items()},
++                  "code": [f"t{i}" for i in range(code)], "creator": creator}
++
++
++def pair(deltas, code=(40, 40), creator=-0.01):
++    rng = np.random.default_rng(0)
++    base = {"dataset": 3.15, "web": 3.41, "dataset_vault": 3.20, "web_vault": 3.40}
++    hard, champ = scores(rng, base, code[0])
++    chall = {"seq": {k: (base[k] + deltas.get(k, 0.0) + hard[k] + rng.normal(0, 0.02, size=800)).astype(np.float32) for k in base},
++             "code": [f"t{i}" for i in range(code[1])], "creator": creator}
++    return champ, chall
++
++
++def test_judge_accepts_a_real_improvement():
++    v = j.decide(*pair({"dataset": -0.03, "web": -0.02, "dataset_vault": -0.03, "web_vault": -0.02}))
++    assert v["accept"] and v["decision"]["gain_percent"] > 0.3 and v["vault"]["gain_percent"] > 0 and not v["reasons"]
++    assert "ACCEPTED" in j.text(v)
++
++
++def test_judge_rejects_small_or_one_sided_or_unconfirmed_changes():
++    small = j.decide(*pair({"dataset": -0.004, "web": -0.004, "dataset_vault": -0.01, "web_vault": -0.01}))
++    assert not small["accept"] and "below" in small["reasons"][0]
++    one_sided = j.decide(*pair({"dataset": -0.09, "web": +0.02, "dataset_vault": -0.05, "web_vault": 0.0}))
++    assert not one_sided["accept"] and any("web got worse" in r for r in one_sided["reasons"])
++    lucky = j.decide(*pair({"dataset": -0.03, "web": -0.03, "dataset_vault": +0.01, "web_vault": +0.01}))
++    assert not lucky["accept"] and any("vault" in r for r in lucky["reasons"])
++
++
++def test_judge_protects_code_and_the_creator():
++    good = {"dataset": -0.03, "web": -0.03, "dataset_vault": -0.03, "web_vault": -0.03}
++    assert not j.decide(*pair(good, code=(40, 36)))["accept"]
++    assert j.decide(*pair(good, code=(40, 38)))["accept"]
++    forgot = j.decide(*pair(good, creator=-2.5))
++    assert not forgot["accept"] and any("Creator" in r for r in forgot["reasons"])
++
++
++# ------------------------------------------------------------------ director with a fake world
++
++class FakeWorld:
++    def __init__(self, verdicts=(), rc=0):
++        self.verdicts, self.rc = list(verdicts), rc
++        self.cmds, self.sides, self.released, self.judged = [], [], [], []
++        self.gpu, self.ram, self.web_dir = 400, 26.0, Path("data/bulk_val_v1")
++
++    def run(self, cmd, timeout_h, nice=0):
++        self.cmds.append(cmd)
++        if "--out-checkpoint" in cmd and self.rc == 0:
++            out = Path(cmd[cmd.index("--out-checkpoint") + 1])
++            out.parent.mkdir(parents=True, exist_ok=True)
++            out.write_bytes(b"weights")
++        return self.rc, "tail of the log"
++
++    def start_side(self, cmd):
++        self.sides.append(cmd)
++
++    def wait_side(self, timeout_s=0):
++        pass
++
++    def stop_children(self):
++        pass
++
++    def unload_teachers(self):
++        pass
++
++    def sleep(self, s):
++        pass
++
++    def gpu_used_mb(self):
++        return self.gpu
++
++    def free_ram_gb(self):
++        return self.ram
++
++    def scores(self, ckpt):
++        return {"dataset": 3.15, "web": 3.41, "code": 40, "creator": -0.01,
++                "web_by_language": {"sk": 3.1, "cs": 3.4, "pl": 3.3, "en": 3.8}}
++
++    def judge(self, champion, challenger):
++        self.judged.append((champion, challenger))
++        v = self.verdicts.pop(0) if self.verdicts else False
++        if isinstance(v, Exception):
++            raise v
++        return {"accept": v, "reasons": [] if v else ["gain +0.05 % is below 0.3 %"], "sets": {"dataset": {"before": 3.15, "after": 3.1, "percent": -1.5}},
++                "decision": {"gain_percent": 1.2 if v else 0.05, "lo": -0.05, "hi": -0.03, "sets": ["dataset", "web"]},
++                "vault": {"gain_percent": 0.9}, "code": {"before": 40, "after": 41, "gained": 2, "lost": 1}, "creator": -0.01}
++
++    def release_name(self, name):
++        return d.next_release_name(name)
++
++    def release(self, name, checkpoint):
++        self.released.append((name, checkpoint))
++        return f"evo/releases/{name}/nova_model_fp32.pt"
++
++
++@pytest.fixture
++def home(tmp_path, monkeypatch):
++    monkeypatch.chdir(tmp_path)
++    for name in ("DIR", "STATE", "LOG", "STOP", "REPORT"):
++        monkeypatch.setattr(d, name, tmp_path / "evo/director" / Path(str(getattr(d, name))).relative_to("evo/director"))
++    monkeypatch.setattr(d, "OUTBOX", tmp_path / "outbox")
++    return tmp_path
++
++
++def fresh():
++    st = d.new_state("evo/releases/NOVA-24M-v1/nova_model_fp32.pt", "NOVA-24M-v1")
++    st["champion"]["scores"] = FakeWorld().scores("")
++    return st
++
++
++def test_names_and_commands():
++    assert d.next_release_name("NOVA-24M-v1") == "NOVA-24M-v2" and d.next_release_name("NOVA") == "NOVA-v2"
++    assert d.free_release_name("NOVA-24M-v1", exists=lambda n: n in ("NOVA-24M-v2", "NOVA-24M-v3")) == "NOVA-24M-v4"
++    cmd = d.train_command(d.RECIPES["weak-language"], "champ.pt", Path("out.pt"), 7, "pl")
++    assert cmd[cmd.index("--boost-lang") + 1] == "pl" and cmd[cmd.index("--init") + 1] == "champ.pt" and "--no-activate" in cmd
++    assert d.weakest_language({"web_by_language": {"sk": 3.1, "en": 3.8}}) == "en" and d.weakest_language(None) == "en"
++
++
++def test_choose_tries_everything_then_prefers_what_worked_and_rests_what_fails():
++    st = fresh()
++    order = []
++    for _ in range(len(d.RECIPES)):
++        n = d.choose(st, now=1000.0)
++        order.append(n)
++        d.record(st, n, 1.0 if n == "gentle" else 0.0, failed=False, now=1000.0)
++        st["history"].append({"recipe": n})
++    assert sorted(order) == sorted(d.RECIPES)
++    st["history"] = []
++    assert d.choose(st, now=1000.0) == "gentle"
++    d.record(st, "code", 0, failed=True, now=1000.0)
++    assert d.recipe_stats(st, "code")["rest_until"] == 0
++    d.record(st, "code", 0, failed=True, now=1000.0)
++    assert "code" not in d.available(st, now=2000.0) and "code" in d.available(st, now=1000.0 + 25 * 3600)
++    only = {"code": d.RECIPES["code"]}
++    assert d.choose(st, now=2000.0, recipes=only) is None
++
++
++def test_accepted_challenger_becomes_the_released_champion(home):
++    st, w = fresh(), FakeWorld(verdicts=[True])
++    rec = d.attempt(st, w, "gentle")
++    assert rec["released"] == "NOVA-24M-v2" and st["champion"]["name"] == "NOVA-24M-v2"
++    assert st["champion"]["checkpoint"].endswith("NOVA-24M-v2/nova_model_fp32.pt") and "scores" not in st["champion"]
++    assert st["accepted"] == 1 and st["rejected_in_a_row"] == 0 and st["current"] is None and st["releases"][-1] == "NOVA-24M-v2"
++    assert w.judged[0][0].endswith("NOVA-24M-v1/nova_model_fp32.pt") and not list((home / "evo/director/challengers").glob("*.pt"))
++    assert w.sides and "--langs" in w.sides[0] and w.sides[0][w.sides[0].index("--langs") + 1] == "en,py,rs"
++    saved = json.loads((home / "evo/director/state.json").read_text())
++    assert saved["champion"]["name"] == "NOVA-24M-v2" and (home / "evo/director/log.jsonl").exists()
++
++
++def test_rejected_and_failed_attempts_never_change_the_champion(home):
++    st, w = fresh(), FakeWorld(verdicts=[False, RuntimeError("judge broke")])
++    d.attempt(st, w, "gentle")
++    assert st["champion"]["name"] == "NOVA-24M-v1" and st["rejected_in_a_row"] == 1 and not w.released
++    rec = d.attempt(st, w, "code")
++    assert "error" in rec and st["champion"]["name"] == "NOVA-24M-v1" and d.recipe_stats(st, "code")["fails"] == 1
++    w.rc = 1
++    rec = d.attempt(st, w, "teachers")
++    assert rec["rc"] == 1 and "verdict" not in rec and len(w.judged) == 2 and st["rejected_in_a_row"] == 1
++    assert st["attempts"] == 3 and len(st["history"]) == 3
++
++
++def test_low_memory_fetches_web_text_instead_of_loading_a_teacher(home):
++    st, w = fresh(), FakeWorld(verdicts=[False])
++    w.ram = 9.0
++    d.attempt(st, w, "gentle")
++    assert "evo.corpus.bulk_web" in w.sides[0]
++
++
++def test_cycle_waits_for_a_busy_gpu_and_measures_a_new_champion(home):
++    st, w = fresh(), FakeWorld(verdicts=[False])
++    w.gpu = 5000
++    assert d.cycle(st, w) == "gpu_busy" and not w.cmds
++    w.gpu = 300
++    del st["champion"]["scores"]
++    what = d.cycle(st, w)
++    assert what.startswith("attempt:") and st["champion"]["scores"]["code"] == 40
++
++
++def test_plateau_starts_the_next_generation_and_a_better_one_takes_over(home):
++    st, w = fresh(), FakeWorld(verdicts=[True])
++    st["rejected_in_a_row"] = d.PLATEAU
++    line = home / "evo/lines/NOVA-53M"
++    line.mkdir(parents=True)
++    (line / "state.json").write_text(json.dumps({"steps_done": 20000, "best_val": 3.9, "finished": False}))
++    assert d.cycle(st, w) == "grow"
++    assert st["grow"]["line"] == "NOVA-53M" and st["grow"]["steps_done"] == 20000 and "evo.engine.train_line" in w.cmds[-1]
++    assert json.loads(w.cmds[-1][w.cmds[-1].index("--config-override") + 1])["d_model"] == 896
++    (line / "state.json").write_text(json.dumps({"steps_done": 300000, "best_val": 3.1, "finished": True, "best_checkpoint": "evo/lines/NOVA-53M/best.pt"}))
++    assert d.cycle(st, w) == "grow"
++    assert st["champion"]["name"] == "NOVA-53M-v1" and st["grow"] is None and st["grown"] == ["NOVA-53M"] and st["rejected_in_a_row"] == 0
++    st["champion"]["scores"] = w.scores("")
++    st["rejected_in_a_row"] = d.PLATEAU            # nothing bigger left: learning attempts go on
++    assert d.cycle(st, w).startswith("attempt:")
++
++
++def test_a_generation_that_keeps_failing_is_given_up(home):
++    st, w = fresh(), FakeWorld(rc=1)
++    st["rejected_in_a_row"] = d.PLATEAU
++    for _ in range(3):
++        d.grow_step(st, w)
++    assert st["grow"] is None and st["grown"] == ["NOVA-53M"]
++
++
++def test_recover_after_a_restart_blames_the_recipe_once_and_cleans_up(home):
++    st = fresh()
++    st["current"] = {"what": "attempt", "recipe": "gentle", "since": 1.0}
++    (home / "evo/director/challengers").mkdir(parents=True)
++    (home / "evo/director/challengers/attempt-9.pt").write_bytes(b"x")
++    d.recover(st)
++    assert st["current"] is None and d.recipe_stats(st, "gentle")["fails"] == 1
++    assert not list((home / "evo/director/challengers").glob("*.pt"))
++
++
++def test_report_is_written_for_the_creator_in_slovak(home):
++    st, w = fresh(), FakeWorld(verdicts=[True, False])
++    (home / "outbox").mkdir()
++    d.attempt(st, w, "gentle")
++    st["champion"]["scores"] = w.scores("")
++    d.attempt(st, w, "code")
++    d.write_report(st)
++    txt = (home / "outbox/nova-hlasenie.txt").read_text()
++    assert "šampión" in txt and "NOVA-24M-v2" in txt and "PRIJATÉ" in txt and "odmietnuté" in txt and "najslabší: en" in txt
++
++
++def test_an_outside_model_can_challenge_the_champion(home):
++    st, w = fresh(), FakeWorld(verdicts=[False, True])
++    rec = d.challenge(st, w, "evo/collective/runs/coll-24m/core_round1.pt", "collective core")
++    assert "released" not in rec and st["champion"]["name"] == "NOVA-24M-v1" and st["rejected_in_a_row"] == 0
++    rec = d.challenge(st, w, "evo/collective/runs/coll-24m/core_round1.pt", "collective core")
++    assert rec["released"] == "NOVA-24M-v2" and w.released[0][1].endswith("core_round1.pt") and st["history"][-1]["recipe"] == "collective core"
+diff --git a/tests/test_teacher_corpus.py b/tests/test_teacher_corpus.py
+index 4410441..c46a0e8 100644
+--- a/tests/test_teacher_corpus.py
++++ b/tests/test_teacher_corpus.py
+@@ -76,3 +76,38 @@ def test_refusals_are_dropped_but_topics_are_not():
+     assert tc.quality_check(t, "Ako jazykový model ti nemôžem pomôcť. " + SK)[1] == "refusal_or_meta"
+     edgy = SK.replace("Fotosyntéza je proces", "Výroba pušného prachu je proces")
+     assert tc.quality_check(t, edgy) == (True, "ok")
++
++
++# ------------------------------------------------------------------ targeting and self-made topics
++
++def test_plan_can_be_limited_to_languages():
++    reg = TeacherRegistry.load()
++    tasks = tc.plan(reg, per_task=2, only=("Qwen3.8-27B",), langs=("pl", "rs"))
++    assert tasks and {t.lang for t in tasks} == {"pl", "rs"}
++
++
++def test_teacher_invents_new_topics_and_the_plan_uses_them(tmp_path, monkeypatch):
++    path = tmp_path / "topics.json"
++    monkeypatch.setattr(tc, "TOPICS_FILE", path)
++
++    class Client:
++        def chat(self, messages, max_tokens=0):
++            if "programming task" in messages[0]["content"]:
++                return "1. rotate a list by k positions\n2. binary search in a sorted list\nok"
++            return "<think>hm</think>- Ako vzniká blesk počas búrky\n- čo je gravitácia\n* Prečo je more slané.\nx"
++
++    added = tc.expand_topics(Client(), 5, path)
++    topics = tc.load_topics(path)
++    assert added == {"language": 2, "code": 1}                       # built-in topics are not repeated
++    assert topics["language"] == ["Ako vzniká blesk počas búrky", "Prečo je more slané"] and topics["code"] == ["rotate a list by k positions"]
++    assert tc.expand_topics(Client(), 5, path) == {"language": 0, "code": 0}      # nor are its own
++    reg = TeacherRegistry.load()
++    all_topics = {t.topic for seed in range(40) for t in tc.plan(reg, per_task=3, seed=seed, only=("Qwen3.8-27B",), langs=("sk", "py"))}
++    assert "Ako vzniká blesk počas búrky" in all_topics and "rotate a list by k positions" in all_topics
++
++
++def test_broken_topics_file_does_not_stop_the_plan(tmp_path, monkeypatch):
++    path = tmp_path / "topics.json"
++    path.write_text("{broken")
++    monkeypatch.setattr(tc, "TOPICS_FILE", path)
++    assert tc.load_topics() == {"language": [], "code": []} and tc.plan(TeacherRegistry.load(), per_task=1)
+-- 
+2.43.0
+
+From 1c939a683ac735d91e5756b4d05188976bcd60cb Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 4 Oct 2026 15:34:36 +0200
+Subject: [PATCH] Constitution: the judge's thresholds and the held-out texts
+ are sealed outside the project and verified before every verdict; if they
+ change the director halts and releases nothing. Director: recipe average-of-5
+ (control for the collective), richer record of every attempt
+
+---
+ evo/constitution.json      |  13 +++++
+ evo/engine/constitution.py | 113 +++++++++++++++++++++++++++++++++++++
+ evo/engine/director.py     |  74 ++++++++++++++++++++++--
+ evo/engine/judge.py        |  30 ++++++----
+ tests/test_director.py     |  67 ++++++++++++++++++++++
+ 5 files changed, 281 insertions(+), 16 deletions(-)
+ create mode 100644 evo/constitution.json
+ create mode 100644 evo/engine/constitution.py
+
+diff --git a/evo/constitution.json b/evo/constitution.json
+new file mode 100644
+index 0000000..1385183
+--- /dev/null
++++ b/evo/constitution.json
+@@ -0,0 +1,13 @@
++{
++ "version": 1,
++ "title": "Rules the director may never change by itself. Only the Creator changes them and seals them again.",
++ "min_gain_pct": 0.3,
++ "max_set_decline_pct": 0.3,
++ "max_code_loss": 2,
++ "creator_min": -0.7,
++ "decision_sets": ["dataset", "web"],
++ "vault_sets": ["dataset_vault", "web_vault"],
++ "vault_must_confirm": true,
++ "releases_are_never_overwritten": true,
++ "creator": "roppik"
++}
+diff --git a/evo/engine/constitution.py b/evo/engine/constitution.py
+new file mode 100644
+index 0000000..74fee19
+--- /dev/null
++++ b/evo/engine/constitution.py
+@@ -0,0 +1,113 @@
++"""
++The constitution: what "better" means and what must never be lost.
++
++The director chooses the STRATEGY (recipes, budgets, order of experiments, model sizes). It may not
++touch the CONSTITUTION: the judge's thresholds, the held-out texts the judge measures on, the Creator
++check. These live in evo/constitution.json and are sealed: a fingerprint of the rules and of the
++held-out data is kept outside the project. Before every decision the director verifies the seal; if
++anything differs it stops and releases nothing until the Creator has looked.
++
++    python -m evo.engine.constitution --verify
++    python -m evo.engine.constitution --seal        # the Creator's act (after he changed the rules)
++
++Seal locations, first one found wins:
++    /etc/ai/nova-constitution.seal                  (root-owned: the strongest; copy it there with sudo)
++    ~/nova-evo-backups/constitution.seal            (outside the repository, read-only)
++This is a tripwire against a program (or a mistake) changing the rules, not cryptography.
++"""
++
++from __future__ import annotations
++
++import argparse
++import hashlib
++import json
++from pathlib import Path
++
++import numpy as np
++
++RULES_FILE = Path("evo/constitution.json")
++SEALS = [Path("/etc/ai/nova-constitution.seal"), Path.home() / "nova-evo-backups" / "constitution.seal"]
++REQUIRED = ("min_gain_pct", "max_set_decline_pct", "max_code_loss", "creator_min", "decision_sets", "vault_sets")
++
++
++class ConstitutionError(RuntimeError):
++    pass
++
++
++def load(path: Path | None = None) -> dict:
++    path = path or RULES_FILE
++    if not path.exists():
++        raise ConstitutionError(f"{path} is missing")
++    rules = json.loads(path.read_text(encoding="utf-8"))
++    missing = [k for k in REQUIRED if k not in rules]
++    if missing:
++        raise ConstitutionError(f"rules are incomplete: {missing}")
++    return rules
++
++
++def fingerprint(rules: dict, sets: dict[str, np.ndarray]) -> dict:
++    """Hash of the rules and of every held-out set the judge uses."""
++    out = {"rules": hashlib.sha256(json.dumps(rules, sort_keys=True, ensure_ascii=False).encode()).hexdigest(), "sets": {}}
++    for name in sorted(sets):
++        a = np.ascontiguousarray(sets[name])
++        out["sets"][name] = hashlib.sha256(str(a.shape).encode() + a.tobytes()).hexdigest()
++    return out
++
++
++def seal_file(seals: list[Path] | None = None) -> Path | None:
++    return next((p for p in (seals or SEALS) if p.exists()), None)
++
++
++def seal(sets: dict[str, np.ndarray], path: Path | None = None, rules_path: Path | None = None) -> Path:
++    path = path or SEALS[-1]
++    path.parent.mkdir(parents=True, exist_ok=True)
++    if path.exists():
++        path.chmod(0o644)
++    path.write_text(json.dumps(fingerprint(load(rules_path), sets), indent=1))
++    path.chmod(0o444)
++    return path
++
++
++def verify(sets: dict[str, np.ndarray], seals: list[Path] | None = None, rules_path: Path | None = None) -> dict:
++    """The rules, if they and the held-out data are exactly what was sealed. Raises ConstitutionError otherwise."""
++    rules = load(rules_path)
++    f = seal_file(seals)
++    if f is None:
++        raise ConstitutionError("no seal found: the Creator has to seal the constitution first")
++    sealed = json.loads(f.read_text())
++    now = fingerprint(rules, sets)
++    if sealed.get("rules") != now["rules"]:
++        raise ConstitutionError("the rules differ from the sealed ones")
++    for name in set(rules["decision_sets"]) | set(rules["vault_sets"]):
++        if name in sealed.get("sets", {}) and sealed["sets"][name] != now["sets"].get(name):
++            raise ConstitutionError(f"held-out set '{name}' differs from the sealed one")
++    if not all(n in now["sets"] for n in rules["decision_sets"]):
++        raise ConstitutionError("a decision set is missing")
++    return rules
++
++
++def main(argv: list[str] | None = None) -> int:
++    ap = argparse.ArgumentParser(description=__doc__)
++    ap.add_argument("--seal", action="store_true")
++    ap.add_argument("--verify", action="store_true")
++    ap.add_argument("--web-val-dir", default="data/bulk_val_v1")
++    args = ap.parse_args(argv)
++    from evo.engine.judge import held_out_sets
++
++    dataset = Path(json.loads(Path("evo/engine/evo_state.json").read_text(encoding="utf-8"))["best_known"]["dataset"])
++    sets = held_out_sets(dataset, Path(args.web_val_dir))
++    if args.seal:
++        p = seal(sets)
++        print(f"sealed: {p}  (stronger: sudo cp {p} {SEALS[0]} && sudo chmod 444 {SEALS[0]})")
++        return 0
++    try:
++        rules = verify(sets)
++    except ConstitutionError as e:
++        print(f"CONSTITUTION BROKEN: {e}")
++        return 1
++    print(f"constitution intact (seal {seal_file()}): " + json.dumps({k: rules[k] for k in REQUIRED}))
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/evo/engine/director.py b/evo/engine/director.py
+index 14f38b3..62303de 100644
+--- a/evo/engine/director.py
++++ b/evo/engine/director.py
+@@ -24,6 +24,8 @@ Robust by construction:
+   * a recipe that fails twice in a row rests for a day
+   * the GPU is never taken from somebody else: if another job holds it, the director waits
+   * evo/director/STOP ends the loop after the running step; the Creator's word stands above it
++  * the director chooses the strategy, never the rules: what "better" means is the sealed constitution
++    (evo.engine.constitution); if the rules or the held-out texts change, it halts and releases nothing
+ """
+ 
+ from __future__ import annotations
+@@ -65,6 +67,9 @@ RECIPES: dict[str, dict[str, Any]] = {
+                                           "--focus": "teacher", "--focus-frac": "0.5"}},
+     "code": {"steps": 5000, "flags": {"--lr": "3e-5", "--bulk-frac": "0.8", "--code-frac": "0.25"}},
+     "collective": {"collective": True, "rounds": 2, "steps": 3000},
++    # control for the collective: five clones with the SAME training (the collective's own settings, other seeds),
++    # simply averaged - no specialities, no votes. Tells whether the organisation adds anything to plain averaging.
++    "average-of-5": {"soup": 5, "steps": 3000, "flags": {"--lr": "1e-4", "--bulk-frac": "0.7", "--code-frac": "0.05"}},
+ }
+ 
+ # Next generations (bigger cores), tried in this order when the champion stops improving.
+@@ -241,6 +246,18 @@ class World:
+     def sleep(self, seconds: float) -> None:
+         time.sleep(seconds)
+ 
++    def average(self, paths: list[str], out: Path) -> None:
++        """Plain mean of the weights of several checkpoints."""
++        import torch
++
++        from evo.collective.ensemble import average_states
++
++        cks = [torch.load(p, map_location="cpu", weights_only=False) for p in paths]
++        ck = {k: v for k, v in cks[0].items() if k != "optimizer"}
++        ck["model_state_dict"] = average_states([c["model_state_dict"] for c in cks])
++        ck["kind"] = "average"
++        torch.save(ck, out)
++
+     # --- judging and releasing
+     def scores(self, checkpoint: str) -> dict:
+         """Numbers for the report and for choosing the weak language."""
+@@ -291,6 +308,20 @@ class World:
+         return str(out)
+ 
+ 
++def halt(state: dict, reason: str) -> None:
++    """The constitution does not hold: stop everything, release nothing, wait for the Creator."""
++    state["halted"] = {"reason": reason, "date": time.strftime("%Y-%m-%d %H:%M")}
++    state["current"] = None
++    STOP.parent.mkdir(parents=True, exist_ok=True)
++    STOP.write_text(f"constitution: {reason}\n")
++    save_state(state)
++    log_event({"event": "halted", "reason": reason})
++
++
++def _broken(exc: Exception) -> bool:
++    return type(exc).__name__ == "ConstitutionError"
++
++
+ # ------------------------------------------------------------------ one attempt
+ 
+ def train_command(recipe: dict, champion: str, out: Path, seed: int, weak: str, steps: int | None = None) -> list[str]:
+@@ -331,7 +362,9 @@ def attempt(state: dict, world: World, name: str, smoke: bool = False, recipes:
+     out = DIR / "challengers" / f"attempt-{n}.pt"
+     out.parent.mkdir(parents=True, exist_ok=True)
+     weak = weakest_language(champ.get("scores"))
+-    rec: dict[str, Any] = {"attempt": n, "recipe": name, "champion": champ["name"], "date": time.strftime("%Y-%m-%d %H:%M")}
++    rec: dict[str, Any] = {"attempt": n, "recipe": name, "champion": champ["name"], "date": time.strftime("%Y-%m-%d %H:%M"),
++                           "start": champ["checkpoint"], "steps": recipe.get("steps"), "flags": recipe.get("flags"),
++                           "clones": recipe.get("soup") or (5 if recipe.get("collective") else 1)}
+     state["current"] = {"what": "attempt", "recipe": name, "since": time.time()}
+     save_state(state)
+     t0 = time.time()
+@@ -347,6 +380,24 @@ def attempt(state: dict, world: World, name: str, smoke: bool = False, recipes:
+         run_dir = Path("evo/collective/runs") / run
+         challenger = collective_challenger(run_dir, champ["checkpoint"]) if rc == 0 else None
+         rec["note"] = "the nodes kept the base" if rc == 0 and challenger is None else ""
++    elif recipe.get("soup"):
++        side = side_command(state, world)
++        if side:
++            world.start_side(side)
++        parts, rc, tail = [], 0, ""
++        for i in range(int(recipe["soup"])):
++            part = out.with_name(f"attempt-{n}-clone{i}.pt")
++            rc, tail = world.run(train_command(recipe, champ["checkpoint"], part, state["seed"] * 10 + i, weak),
++                                 timeout_h=recipe["steps"] / 9000 + 0.8)
++            if rc != 0 or not part.exists():
++                rc = rc or 1
++                break
++            parts.append(str(part))
++        if rc == 0 and len(parts) >= 2:
++            world.average(parts, out)
++        for f in out.parent.glob(f"attempt-{n}-clone*.pt"):
++            f.unlink(missing_ok=True)
++        challenger = str(out) if rc == 0 and out.exists() else None
+     else:
+         if not smoke:
+             side = side_command(state, world)
+@@ -377,7 +428,9 @@ def attempt(state: dict, world: World, name: str, smoke: bool = False, recipes:
+                     failed = True
+         except Exception as exc:  # a broken judge must never promote anything
+             rec["error"] = f"{type(exc).__name__}: {exc}"[:400]
+-            failed = True
++            failed = not _broken(exc)          # a broken constitution is not the recipe's fault
++            if _broken(exc):
++                halt(state, str(exc))
+     elif failed:
+         rec["tail"] = tail[-500:]
+     if challenger and Path(challenger).exists() and str(Path(challenger).parent) == str(out.parent):
+@@ -386,10 +439,11 @@ def attempt(state: dict, world: World, name: str, smoke: bool = False, recipes:
+         for f in (Path("evo/collective/runs") / f"director-{n}").glob("*.pt"):
+             f.unlink(missing_ok=True)
+     state["attempts"] = n
+-    record(state, name, gain, failed)
++    if not state.get("halted"):
++        record(state, name, gain, failed)
+     if rec.get("released"):
+         state["rejected_in_a_row"] = 0
+-    elif not failed:
++    elif not failed and not state.get("halted"):
+         state["rejected_in_a_row"] += 1
+     state["history"] = (state["history"] + [rec])[-200:]
+     state["current"] = None
+@@ -418,6 +472,8 @@ def challenge(state: dict, world: World, checkpoint: str, label: str = "external
+                 rec["released"] = new
+     except Exception as exc:
+         rec["error"] = f"{type(exc).__name__}: {exc}"[:400]
++        if _broken(exc):
++            halt(state, str(exc))
+     state["history"] = (state["history"] + [rec])[-200:]
+     save_state(state)
+     log_event({"event": "challenge", **rec})
+@@ -474,6 +530,10 @@ def grow_step(state: dict, world: World, hours: float = 3.0, ladder: list[dict]
+                     rec["released"] = name
+         except Exception as exc:
+             rec["error"] = f"{type(exc).__name__}: {exc}"[:400]
++            if _broken(exc):                   # keep the finished generation: it is judged again once the Creator has looked
++                halt(state, str(exc))
++                log_event(rec)
++                return rec
+         state["grown"].append(g["line"])
+         state["grow"] = None
+         if not rec.get("released"):
+@@ -491,7 +551,10 @@ def report(state: dict, now: float | None = None) -> str:
+     c = state["champion"]
+     s = c.get("scores") or {}
+     days = (now - state["started"]) / 86400
+-    L = [f"NOVA: hlásenie riaditeľa ({time.strftime('%Y-%m-%d %H:%M', time.localtime(now))})", "",
++    L = [f"NOVA: hlásenie riaditeľa ({time.strftime('%Y-%m-%d %H:%M', time.localtime(now))})", ""]
++    if state.get("halted"):
++        L += [f"ZASTAVENÉ {state['halted']['date']}: ústava nesedí ({state['halted']['reason']}). Nič sa nevydáva, čaká sa na tvorcu.", ""]
++    L += [
+          f"Súčasný model (šampión): {c['name']}",
+          f"Riaditeľ beží {days:.1f} dňa; bez zásahu zvonka {(now - (state['interventions'][-1]['time'] if state['interventions'] else state['started'])) / 86400:.1f} dňa "
+          f"(zásahov spolu: {len(state['interventions'])})",
+@@ -626,6 +689,7 @@ def main(argv: list[str] | None = None) -> int:
+         state = new_state(args.champion, args.name or Path(args.champion).parent.name)
+         log_event({"event": "start", "champion": state["champion"]})
+     recover(state)
++    state.pop("halted", None)            # started again (by the Creator): the seal is checked at the next verdict
+     save_state(state)
+ 
+     def stop_now(*_):
+diff --git a/evo/engine/judge.py b/evo/engine/judge.py
+index 4238f4e..ee5835c 100644
+--- a/evo/engine/judge.py
++++ b/evo/engine/judge.py
+@@ -4,11 +4,13 @@ The judge: is a challenger really better than the champion?
+ Every decision the director makes on its own goes through here. A challenger replaces the champion only if
+ 
+   * the mean loss on the two decision sets (held-out dataset text + held-out web text) improves by at
+-    least MIN_GAIN_PCT, with the whole 95 % bootstrap interval below zero,
+-  * no single decision set gets worse by more than MAX_SET_DECLINE_PCT,
++    least min_gain_pct, with the whole 95 % bootstrap interval below zero,
++  * no single decision set gets worse by more than max_set_decline_pct,
+   * the vault (a second pair of held-out sets that never steer training choices) does not get worse,
+-  * the code exam does not lose more than MAX_CODE_LOSS tasks,
++  * the code exam does not lose more than max_code_loss tasks,
+   * it still knows its Creator.
++The numbers are the constitution (evo/constitution.json): sealed, verified before every verdict, and not
++the director's to change (evo.engine.constitution).
+ 
+ The vault is there because the director asks this question many times a day: a challenger that only
+ fits the decision sets by luck fails on text that was never used to choose anything.
+@@ -26,12 +28,10 @@ from typing import Any
+ 
+ import numpy as np
+ 
+-MIN_GAIN_PCT = 0.3
+-MAX_SET_DECLINE_PCT = 0.3
+-MAX_CODE_LOSS = 2
+-CREATOR_MIN = -0.7
+ CACHE = Path("evo/director/scores")
+-DECISION, VAULT = ("dataset", "web"), ("dataset_vault", "web_vault")
++# Thresholds are not here on purpose: they are the constitution (evo/constitution.json, sealed).
++DEFAULT_RULES = {"min_gain_pct": 0.3, "max_set_decline_pct": 0.3, "max_code_loss": 2, "creator_min": -0.7,
++                 "decision_sets": ["dataset", "web"], "vault_sets": ["dataset_vault", "web_vault"], "vault_must_confirm": True}
+ 
+ 
+ def held_out_sets(dataset: Path, web_dir: Path, per_lang: int = 400) -> dict[str, np.ndarray]:
+@@ -94,10 +94,14 @@ def score(checkpoint: str | Path, sets: dict[str, np.ndarray], tokenizer: str, d
+     return {"seq": seq, "code": code, "creator": creator}
+ 
+ 
+-def decide(champion: dict, challenger: dict) -> dict[str, Any]:
++def decide(champion: dict, challenger: dict, rules: dict | None = None) -> dict[str, Any]:
+     """The verdict. `champion` and `challenger` are results of score() on the same sets."""
+     from evo.collective.stats import paired_bootstrap, percent, verdict
+ 
++    rules = rules or DEFAULT_RULES
++    MIN_GAIN_PCT, MAX_SET_DECLINE_PCT = float(rules["min_gain_pct"]), float(rules["max_set_decline_pct"])
++    MAX_CODE_LOSS, CREATOR_MIN = int(rules["max_code_loss"]), float(rules["creator_min"])
++    DECISION, VAULT = tuple(rules["decision_sets"]), tuple(rules["vault_sets"])
+     out: dict[str, Any] = {"sets": {}, "reasons": []}
+     for name in champion["seq"]:
+         a, b = champion["seq"][name], challenger["seq"][name]
+@@ -121,7 +125,7 @@ def decide(champion: dict, challenger: dict) -> dict[str, Any]:
+         vb = np.concatenate([challenger["seq"][n] for n in vault])
+         vgain = -percent(float(va.mean()), float(vb.mean()))
+         out["vault"] = {"sets": vault, "gain_percent": round(vgain, 2)}
+-        if vgain <= 0:
++        if vgain <= 0 and rules.get("vault_must_confirm", True):
+             out["reasons"].append(f"the vault does not confirm it ({vgain:+.2f} %)")
+     if champion.get("code") is not None and challenger.get("code") is not None:
+         ca, cb = set(champion["code"]), set(challenger["code"])
+@@ -136,9 +140,13 @@ def decide(champion: dict, challenger: dict) -> dict[str, Any]:
+ 
+ 
+ def judge(champion: str, challenger: str, dataset: Path, web_dir: Path = Path("data/bulk_val_v1"), device: str = "auto") -> dict:
++    """Judge by the sealed constitution. Raises ConstitutionError if the rules or the held-out data were changed."""
++    from evo.engine import constitution
++
+     sets = held_out_sets(dataset, web_dir)
++    rules = constitution.verify(sets)
+     tokenizer = str(dataset / "tokenizer.json")
+-    return decide(score(champion, sets, tokenizer, device), score(challenger, sets, tokenizer, device, cache=None))
++    return decide(score(champion, sets, tokenizer, device), score(challenger, sets, tokenizer, device, cache=None), rules)
+ 
+ 
+ def text(v: dict) -> str:
+diff --git a/tests/test_director.py b/tests/test_director.py
+index 5a20f0d..b39faa8 100644
+--- a/tests/test_director.py
++++ b/tests/test_director.py
+@@ -81,6 +81,10 @@ class FakeWorld:
+     def sleep(self, s):
+         pass
+ 
++    def average(self, paths, out):
++        self.averaged = list(paths)
++        Path(out).write_bytes(b"mean")
++
+     def gpu_used_mb(self):
+         return self.gpu
+ 
+@@ -243,3 +247,66 @@ def test_an_outside_model_can_challenge_the_champion(home):
+     assert "released" not in rec and st["champion"]["name"] == "NOVA-24M-v1" and st["rejected_in_a_row"] == 0
+     rec = d.challenge(st, w, "evo/collective/runs/coll-24m/core_round1.pt", "collective core")
+     assert rec["released"] == "NOVA-24M-v2" and w.released[0][1].endswith("core_round1.pt") and st["history"][-1]["recipe"] == "collective core"
++
++
++def test_average_of_identical_clones_is_a_recipe_like_any_other(home):
++    st, w = fresh(), FakeWorld(verdicts=[True])
++    rec = d.attempt(st, w, "average-of-5")
++    trains = [c for c in w.cmds if "evo.engine.long_train" in c]
++    assert len(trains) == 5 and len({c[c.index("--seed") + 1] for c in trains}) == 5 and len(w.averaged) == 5
++    assert all(c[c.index("--lr") + 1] == "1e-4" for c in trains)
++    assert rec["released"] == "NOVA-24M-v2" and rec["clones"] == 5 and rec["steps"] == 3000 and rec["start"].endswith("NOVA-24M-v1/nova_model_fp32.pt")
++    assert not list((home / "evo/director/challengers").glob("*.pt"))
++
++
++def test_a_broken_constitution_halts_everything_and_blames_no_recipe(home):
++    from evo.engine.constitution import ConstitutionError
++
++    st, w = fresh(), FakeWorld(verdicts=[ConstitutionError("the rules differ from the sealed ones")])
++    rec = d.attempt(st, w, "gentle")
++    assert "ConstitutionError" in rec["error"] and st["halted"]["reason"].startswith("the rules differ")
++    assert (home / "evo/director/STOP").exists() and not w.released and st["champion"]["name"] == "NOVA-24M-v1"
++    assert d.recipe_stats(st, "gentle")["fails"] == 0 and st["rejected_in_a_row"] == 0
++    assert "ZASTAVENÉ" in d.report(st) and "ústava" in d.report(st)
++
++
++# ------------------------------------------------------------------ constitution
++
++def test_constitution_seal_detects_changed_rules_and_changed_data(tmp_path):
++    from evo.engine import constitution as c
++
++    rules = tmp_path / "constitution.json"
++    rules.write_text(Path("evo/constitution.json").read_text() if Path("evo/constitution.json").exists() else json.dumps(j.DEFAULT_RULES))
++    seal = tmp_path / "out" / "constitution.seal"
++    rng = np.random.default_rng(0)
++    sets = {k: rng.integers(0, 1000, size=(20, 16)).astype(np.int32) for k in ("dataset", "web", "dataset_vault", "web_vault")}
++    with pytest.raises(c.ConstitutionError, match="no seal"):
++        c.verify(sets, seals=[seal], rules_path=rules)
++    c.seal(sets, seal, rules)
++    assert c.verify(sets, seals=[seal], rules_path=rules)["min_gain_pct"] == 0.3
++    easier = json.loads(rules.read_text())
++    easier["min_gain_pct"] = 0.0                                    # somebody makes winning easier
++    rules.write_text(json.dumps(easier))
++    with pytest.raises(c.ConstitutionError, match="rules differ"):
++        c.verify(sets, seals=[seal], rules_path=rules)
++    c.seal(sets, seal, rules)                                        # the Creator seals the new rules
++    assert c.verify(sets, seals=[seal], rules_path=rules)["min_gain_pct"] == 0.0
++    moved = {**sets, "web": sets["web"][::-1].copy()}                # held-out text was touched
++    with pytest.raises(c.ConstitutionError, match="'web' differs"):
++        c.verify(moved, seals=[seal], rules_path=rules)
++    rules.write_text(json.dumps({"min_gain_pct": 0.3}))
++    with pytest.raises(c.ConstitutionError, match="incomplete"):
++        c.load(rules)
++
++
++def test_repo_constitution_matches_the_judge_defaults():
++    from evo.engine import constitution as c
++
++    rules = c.load(Path(__file__).resolve().parents[1] / "evo/constitution.json")
++    assert {k: rules[k] for k in j.DEFAULT_RULES} == j.DEFAULT_RULES and rules["creator"] == "roppik"
++
++
++def test_judge_follows_the_rules_it_is_given():
++    change = {"dataset": -0.004, "web": -0.004, "dataset_vault": -0.01, "web_vault": -0.01}
++    assert not j.decide(*pair(change))["accept"]
++    assert j.decide(*pair(change), rules={**j.DEFAULT_RULES, "min_gain_pct": 0.05})["accept"]
+-- 
+2.43.0
+
+From 0493a3abc6c2292281bc9e481bf5fbee095a0e0e Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 4 Oct 2026 15:51:53 +0200
+Subject: [PATCH] Trial and error on itself: the director edits the champion's
+ structure in place (one more layer, wider/narrower local view;
+ nova/surgery.py keeps the function exact), derives variations of recipes that
+ won, keeps a new champion on probation and steps back if it is worse on fresh
+ text; shorter attempts; size limit in the constitution
+
+---
+ evo/constitution.json  |  13 ++-
+ evo/engine/director.py | 233 ++++++++++++++++++++++++++++++++++++-----
+ evo/engine/judge.py    |  13 ++-
+ nova/surgery.py        | 114 ++++++++++++++++++++
+ tests/test_director.py |  96 ++++++++++++++++-
+ tests/test_surgery.py  |  73 +++++++++++++
+ 6 files changed, 505 insertions(+), 37 deletions(-)
+ create mode 100644 nova/surgery.py
+ create mode 100644 tests/test_surgery.py
+
+diff --git a/evo/constitution.json b/evo/constitution.json
+index 1385183..64fac84 100644
+--- a/evo/constitution.json
++++ b/evo/constitution.json
+@@ -5,9 +5,16 @@
+  "max_set_decline_pct": 0.3,
+  "max_code_loss": 2,
+  "creator_min": -0.7,
+- "decision_sets": ["dataset", "web"],
+- "vault_sets": ["dataset_vault", "web_vault"],
++ "decision_sets": [
++  "dataset",
++  "web"
++ ],
++ "vault_sets": [
++  "dataset_vault",
++  "web_vault"
++ ],
+  "vault_must_confirm": true,
+  "releases_are_never_overwritten": true,
+- "creator": "roppik"
++ "creator": "roppik",
++ "max_parameters": 60000000
+ }
+diff --git a/evo/engine/director.py b/evo/engine/director.py
+index 62303de..af001b1 100644
+--- a/evo/engine/director.py
++++ b/evo/engine/director.py
+@@ -5,12 +5,16 @@ The director: NOVA runs its own improvement loop, day after day, without anybody
+     python -m evo.engine.director --smoke         # one tiny attempt end to end (nothing is released)
+ 
+ One cycle:
+-    1. pick a way to learn (recipe) - the ones that produced accepted champions are tried more often
++    1. pick a recipe - a way to learn, or a change of its own structure (one more layer, a wider or narrower
++       local view: nova/surgery.py); the ones that produced accepted champions are tried more often, and a
++       winner gets variations of itself (other learning rate, data mix, length)
+     2. train a challenger from the current champion (the champion itself is never modified)
+     3. the judge compares challenger and champion on text nobody trained on (evo.engine.judge)
+     4. accepted -> frozen as the next release (backup, git tag), it becomes the champion
+        rejected -> thrown away
+-    5. report for the Creator (Slovak) in evo/director/report.txt and in the agent outbox
++    5. a released champion is on probation: checked once more against its predecessor on fresh text; if it is
++       significantly worse, the director steps back to the predecessor
++    6. report for the Creator (Slovak) in evo/director/report.txt and in the agent outbox
+ While the GPU trains, the CPU works on the side: a teacher writes texts for the weakest language, or the
+ next part of clean web text is fetched.
+ 
+@@ -47,25 +51,35 @@ STATE, LOG, STOP, REPORT = DIR / "state.json", DIR / "log.jsonl", DIR / "STOP",
+ OUTBOX = Path.home() / "nova-agent" / "outbox"
+ PY = sys.executable
+ 
+-PLATEAU = 8            # rejected attempts in a row before the next generation is started
++PLATEAU = 16           # rejected attempts in a row before a new generation is trained from scratch (the slow way)
+ COOLDOWN_H = 24.0      # a recipe that failed twice in a row rests this long
+ DISCOUNT = 0.93
+ GPU_BUSY_MB = 1500     # more than this in use by somebody else -> wait
+ SIDE_RAM_GB = 24       # free RAM a teacher on the CPU needs next to a training run
+ TEACHER = "Qwen3.6-35B-A3B"
++MAX_OWN_RECIPES = 8    # recipes the director derived itself (variations of what worked)
+ 
+ TRAIN_COMMON = ["--no-activate", "--batch-size", "64", "--warmup", "100", "--eval-every", "2000", "--patience", "99",
+                 "--extra-dirs", "data/teacher_v1,data/web_v1", "--bulk-dir", "data/bulk_v1"]
+ 
+-# Ways to learn. WEAK is replaced by the weakest natural language of the champion.
++# Trial and error, fast: every attempt is 15-30 minutes. WEAK is replaced by the champion's weakest language.
+ RECIPES: dict[str, dict[str, Any]] = {
+-    "gentle": {"steps": 6000, "flags": {"--lr": "2e-5", "--bulk-frac": "0.95", "--code-frac": "0.03"}},
+-    "fresh-web": {"steps": 8000, "flags": {"--lr": "5e-5", "--bulk-frac": "0.97", "--code-frac": "0.02"}},
+-    "weak-language": {"steps": 6000, "flags": {"--lr": "3e-5", "--bulk-frac": "0.9", "--code-frac": "0.03",
++    # --- ways to learn
++    "gentle": {"steps": 4000, "flags": {"--lr": "2e-5", "--bulk-frac": "0.95", "--code-frac": "0.03"}},
++    "fresh-web": {"steps": 5000, "flags": {"--lr": "5e-5", "--bulk-frac": "0.97", "--code-frac": "0.02"}},
++    "weak-language": {"steps": 4000, "flags": {"--lr": "3e-5", "--bulk-frac": "0.9", "--code-frac": "0.03",
+                                                "--boost-lang": "WEAK", "--boost-frac": "0.5"}},
+     "teachers": {"steps": 3000, "flags": {"--lr": "3e-5", "--bulk-frac": "0.6", "--code-frac": "0.03",
+                                           "--focus": "teacher", "--focus-frac": "0.5"}},
+-    "code": {"steps": 5000, "flags": {"--lr": "3e-5", "--bulk-frac": "0.8", "--code-frac": "0.25"}},
++    "code": {"steps": 4000, "flags": {"--lr": "3e-5", "--bulk-frac": "0.8", "--code-frac": "0.25"}},
++    # --- changes of its own structure, in place (nova/surgery.py): the edited model starts as an exact copy
++    "one-more-layer": {"surgery": {"op": "add_layer"}, "steps": 6000,
++                       "flags": {"--lr": "5e-5", "--warmup": "300", "--bulk-frac": "0.95", "--code-frac": "0.03"}},
++    "wider-view": {"surgery": {"op": "kernel", "delta": 2}, "steps": 4000,
++                   "flags": {"--lr": "4e-5", "--warmup": "300", "--bulk-frac": "0.95", "--code-frac": "0.03"}},
++    "narrower-view": {"surgery": {"op": "kernel", "delta": -2}, "steps": 5000,
++                      "flags": {"--lr": "4e-5", "--warmup": "300", "--bulk-frac": "0.95", "--code-frac": "0.03"}},
++    # --- several models
+     "collective": {"collective": True, "rounds": 2, "steps": 3000},
+     # control for the collective: five clones with the SAME training (the collective's own settings, other seeds),
+     # simply averaged - no specialities, no votes. Tells whether the organisation adds anything to plain averaging.
+@@ -109,9 +123,14 @@ def next_release_name(name: str) -> str:
+     return f"{m.group(1)}-v{int(m.group(2)) + 1}" if m else f"{name}-v2"
+ 
+ 
+-def free_release_name(name: str, exists: Callable[[str], bool] | None = None) -> str:
+-    """Next version of `name` that has no release folder yet (a release is never overwritten)."""
++def free_release_name(name: str, exists: Callable[[str], bool] | None = None, params: int | None = None) -> str:
++    """Next version of `name` that has no release folder yet (a release is never overwritten).
++
++    A champion that changed its size starts a new line: NOVA-24M-v3 with 25.3 M parameters -> NOVA-25M-v1."""
+     exists = exists or (lambda n: (Path("evo/releases") / n).exists())
++    m = re.match(r"^(.*?)-(\d+)M-v\d+$", name)
++    if params and m and int(round(params / 1e6)) != int(m.group(2)):
++        name = f"{m.group(1)}-{int(round(params / 1e6))}M-v0"
+     new = next_release_name(name)
+     while exists(new):
+         new = next_release_name(new)
+@@ -124,9 +143,63 @@ def recipe_stats(state: dict, name: str) -> dict:
+     return state["recipes"].setdefault(name, {"runs": 0.0, "gain": 0.0, "fails": 0, "rest_until": 0.0})
+ 
+ 
++def all_recipes(state: dict) -> dict[str, dict]:
++    """The built-in recipes plus the ones the director derived itself."""
++    return {**RECIPES, **state.get("own_recipes", {})}
++
++
++def mutate_recipe(name: str, recipe: dict, rng) -> tuple[str, dict] | None:
++    """A variation of a recipe that just produced a champion: one knob turned (trial and error on its own method)."""
++    if "flags" not in recipe or recipe.get("collective"):
++        return None
++    new = {**recipe, "flags": dict(recipe["flags"]), "parent": name.split("~")[0]}
++    knob = rng.choice(["lr", "lr", "steps", "bulk", "code"])
++    up = rng.random() < 0.5
++    if knob == "lr":
++        v = float(new["flags"]["--lr"]) * (2.0 if up else 0.5)
++        v = min(2e-4, max(5e-6, v))
++        new["flags"]["--lr"] = f"{v:.1e}".replace("e-0", "e-")
++        tag = f"lr{new['flags']['--lr']}"
++    elif knob == "steps":
++        new["steps"] = int(min(12000, max(2000, round(recipe["steps"] * (1.5 if up else 0.67), -2))))
++        tag = f"steps{new['steps']}"
++    elif knob == "bulk":
++        v = min(0.98, max(0.5, float(new["flags"].get("--bulk-frac", "0.9")) + (0.07 if up else -0.1)))
++        new["flags"]["--bulk-frac"] = f"{v:.2f}"
++        tag = f"web{new['flags']['--bulk-frac']}"
++    else:
++        v = min(0.4, max(0.01, float(new["flags"].get("--code-frac", "0.03")) * (2.0 if up else 0.5)))
++        new["flags"]["--code-frac"] = f"{v:.3f}".rstrip("0")
++        tag = f"code{new['flags']['--code-frac']}"
++    if new["flags"] == recipe["flags"] and new["steps"] == recipe["steps"]:
++        return None
++    return f"{new['parent']}~{tag}", new
++
++
++def learn_from(state: dict, name: str, accepted: bool) -> str | None:
++    """After an attempt: a winner gets a variation of itself; a home-made recipe that keeps losing is dropped."""
++    import random
++
++    own = state.setdefault("own_recipes", {})
++    made = None
++    if accepted:
++        m = mutate_recipe(name, all_recipes(state)[name], random.Random(state["seed"] * 31 + state["attempts"]))
++        if m and m[0] not in all_recipes(state):
++            own[m[0]] = m[1]
++            made = m[0]
++    for n in list(own):
++        st = state["recipes"].get(n)
++        if st and st["runs"] >= 3.0 and st["gain"] <= 0:          # tried enough, never produced a champion
++            del own[n]
++    while len(own) > MAX_OWN_RECIPES:                              # keep the ones with the best record
++        worst = min(own, key=lambda n: (recipe_stats(state, n)["gain"] / max(recipe_stats(state, n)["runs"], 0.2), n != made))
++        del own[worst]
++    return made
++
++
+ def available(state: dict, now: float | None = None, recipes: dict | None = None) -> list[str]:
+     now = time.time() if now is None else now
+-    return [n for n in (recipes or RECIPES) if recipe_stats(state, n)["rest_until"] <= now]
++    return [n for n in (recipes or all_recipes(state)) if recipe_stats(state, n)["rest_until"] <= now]
+ 
+ 
+ def choose(state: dict, now: float | None = None, recipes: dict | None = None, exploration: float = 0.5) -> str | None:
+@@ -270,7 +343,15 @@ class World:
+         if web is not None and len(web) % 4 == 0:
+             n = len(web) // 4
+             out["web_by_language"] = {l: round(float(web[i * n:(i + 1) * n].mean()), 4) for i, l in enumerate(("sk", "cs", "pl", "en"))}
+-        out.update({"code": len(s["code"] or []), "creator": s["creator"]})
++        out.update({"code": len(s["code"] or []), "creator": s["creator"], "params": s.get("params")})
++        try:
++            import torch
++
++            from nova import surgery
++
++            out["genome"] = surgery.genome(torch.load(checkpoint, map_location="cpu", weights_only=False))
++        except Exception:
++            pass
+         return out
+ 
+     def judge(self, champion: str, challenger: str) -> dict:
+@@ -278,8 +359,46 @@ class World:
+ 
+         return judge.judge(champion, challenger, self.dataset, self.web_dir)
+ 
+-    def release_name(self, champion_name: str) -> str:
+-        return free_release_name(champion_name)
++    def release_name(self, champion_name: str, params: int | None = None) -> str:
++        return free_release_name(champion_name, params=params)
++
++    def surgery(self, checkpoint: str, op: dict, out: Path, seed: int) -> str | None:
++        """Edit the champion's structure in place (exact copy at first); None if the change is not possible."""
++        import torch
++
++        from evo.engine import constitution
++        from nova import surgery
++
++        ck = torch.load(checkpoint, map_location="cpu", weights_only=False)
++        new = surgery.apply(ck, op, max_parameters=int(constitution.load().get("max_parameters", 0)) or None, seed=seed)
++        if new is None:
++            return None
++        torch.save(new, out)
++        return str(out)
++
++    def probation(self, previous: str, new: str, index: int, per_lang: int = 400) -> dict:
++        """A released champion against its predecessor on web text that no decision has used (a fresh window each time)."""
++        import numpy as np
++
++        from evo.collective.node import load_node
++        from evo.collective.stats import paired_bootstrap, seq_loss
++        import torch
++
++        rows = []
++        for name in ("sk", "cs", "pl", "en"):
++            files = sorted(self.web_dir.glob(f"{name}-*.npy"))
++            if files:
++                data = np.load(files[0], mmap_mode="r")
++                start = 2000 + per_lang * (index % max(1, (len(data) - 2000) // per_lang))
++                rows.append(np.asarray(data[start:start + per_lang]))
++        if not rows:
++            return {"diff": 0.0, "lo": 0.0, "hi": 0.0, "n": 0}
++        seqs = np.concatenate(rows)
++        device = "cuda" if torch.cuda.is_available() else "cpu"
++        tok = str(self.dataset / "tokenizer.json")
++        a = seq_loss(load_node("previous", previous, tok, "", device), seqs)
++        b = seq_loss(load_node("new", new, tok, "", device), seqs)
++        return paired_bootstrap(a, b)
+ 
+     def release(self, name: str, checkpoint: str) -> str | None:
+         """Freeze the accepted challenger; returns the released full-precision weights (or None)."""
+@@ -355,7 +474,7 @@ def side_command(state: dict, world: World) -> list[str] | None:
+ 
+ def attempt(state: dict, world: World, name: str, smoke: bool = False, recipes: dict | None = None) -> dict:
+     """Train one challenger with recipe `name`, judge it, release it if accepted."""
+-    recipe = (recipes or RECIPES)[name]
++    recipe = (recipes or all_recipes(state))[name]
+     champ = state["champion"]
+     state["seed"] += 1
+     n = state["attempts"] + 1
+@@ -399,12 +518,22 @@ def attempt(state: dict, world: World, name: str, smoke: bool = False, recipes:
+             f.unlink(missing_ok=True)
+         challenger = str(out) if rc == 0 and out.exists() else None
+     else:
+-        if not smoke:
+-            side = side_command(state, world)
+-            if side:
+-                world.start_side(side)
+-        rc, tail = world.run(train_command(recipe, champ["checkpoint"], out, state["seed"], weak, 30 if smoke else None),
+-                             timeout_h=recipe["steps"] / 9000 + 0.8)
++        init: str | None = champ["checkpoint"]
++        edited = out.with_name(f"attempt-{n}-init.pt")
++        if recipe.get("surgery"):                      # change its own structure first; the copy starts out identical
++            init = world.surgery(champ["checkpoint"], recipe["surgery"], edited, state["seed"])
++            rec["surgery"] = recipe["surgery"]
++        if init is None:
++            rc, tail = 1, "this change of structure is not possible for the champion (size limit or range)"
++            rec["note"] = tail
++        else:
++            if not smoke:
++                side = side_command(state, world)
++                if side:
++                    world.start_side(side)
++            rc, tail = world.run(train_command(recipe, init, out, state["seed"], weak, 30 if smoke else None),
++                                 timeout_h=recipe["steps"] / 9000 + 0.8)
++        edited.unlink(missing_ok=True)
+         challenger = str(out) if rc == 0 and out.exists() else None
+     rec.update({"rc": rc, "hours": round((time.time() - t0) / 3600, 2), "weak": weak})
+     failed = rc != 0
+@@ -416,13 +545,16 @@ def attempt(state: dict, world: World, name: str, smoke: bool = False, recipes:
+             rec["sets"] = {k: [s["before"], s["after"], s["percent"]] for k, s in v["sets"].items()}
+             gain = v["decision"]["gain_percent"] if v["accept"] else 0.0
+             if v["accept"] and not smoke:
+-                new = world.release_name(champ["name"])
++                new = world.release_name(champ["name"], v.get("params"))
+                 released = world.release(new, challenger)
+                 if released:
+                     state["champion"] = {"name": new, "checkpoint": released, "since": time.time()}
+                     state["releases"].append(new)
+                     state["accepted"] += 1
+                     rec["released"] = new
++                    # on probation: checked once more on text no decision has used; worst case it steps back
++                    state["probation"] = {"name": new, "recipe": name, "gain": gain,
++                                          "previous": {k: champ[k] for k in ("name", "checkpoint", "scores") if k in champ}}
+                 else:
+                     rec["note"] = "accepted, but the release failed"
+                     failed = True
+@@ -441,6 +573,9 @@ def attempt(state: dict, world: World, name: str, smoke: bool = False, recipes:
+     state["attempts"] = n
+     if not state.get("halted"):
+         record(state, name, gain, failed)
++        made = learn_from(state, name, bool(rec.get("released")))
++        if made:
++            rec["new_recipe"] = made
+     if rec.get("released"):
+         state["rejected_in_a_row"] = 0
+     elif not failed and not state.get("halted"):
+@@ -480,6 +615,34 @@ def challenge(state: dict, world: World, checkpoint: str, label: str = "external
+     return rec
+ 
+ 
++def probation_step(state: dict, world: World) -> str:
++    """The newest champion once more against its predecessor, on fresh text. Significantly worse -> step back."""
++    pr = state["probation"]
++    state["probation"] = None
++    champ = state["champion"]
++    if champ["name"] != pr["name"]:
++        return "probation:skipped"
++    try:
++        r = world.probation(pr["previous"]["checkpoint"], champ["checkpoint"], len(state["releases"]))
++    except Exception as exc:
++        log_event({"event": "probation_error", "name": pr["name"], "error": f"{type(exc).__name__}: {exc}"[:300]})
++        save_state(state)
++        return "probation:error"
++    back = r.get("n", 0) > 0 and r["lo"] > 0                      # the whole interval says: worse than before
++    rec = {"event": "probation", "name": pr["name"], "previous": pr["previous"]["name"], "result": r, "reverted": back}
++    if back:
++        state["champion"] = dict(pr["previous"])
++        state.setdefault("reverted", []).append(pr["name"])
++        state["rejected_in_a_row"] += 1
++        s = recipe_stats(state, pr["recipe"])                      # the recipe loses the credit it got
++        s["gain"] = max(0.0, s["gain"] - float(pr.get("gain", 0.0)))
++        state["history"] = (state["history"] + [{"attempt": state["attempts"], "recipe": pr["recipe"], "date": time.strftime("%Y-%m-%d %H:%M"),
++                                                 "rc": 0, "reverted": pr["name"], "probation": r}])[-200:]
++    save_state(state)
++    log_event(rec)
++    return "probation:reverted" if back else "probation:kept"
++
++
+ # ------------------------------------------------------------------ next generation
+ 
+ def grow_step(state: dict, world: World, hours: float = 3.0, ladder: list[dict] | None = None) -> dict | None:
+@@ -558,7 +721,7 @@ def report(state: dict, now: float | None = None) -> str:
+          f"Súčasný model (šampión): {c['name']}",
+          f"Riaditeľ beží {days:.1f} dňa; bez zásahu zvonka {(now - (state['interventions'][-1]['time'] if state['interventions'] else state['started'])) / 86400:.1f} dňa "
+          f"(zásahov spolu: {len(state['interventions'])})",
+-         f"Pokusy o zlepšenie: {state['attempts']}, prijaté: {state['accepted']}, odmietnuté za sebou: {state['rejected_in_a_row']} (pri {PLATEAU} sa začne väčšia generácia)",
++         f"Pokusy o zlepšenie: {state['attempts']}, prijaté: {state['accepted']}, odmietnuté za sebou: {state['rejected_in_a_row']} (pri {PLATEAU} sa začne generácia od nuly)",
+          f"Vydania: {', '.join(state['releases'])}"]
+     if s:
+         L.append(f"Strata na odloženom texte: dataset {s.get('dataset')}, web {s.get('web')}; programovanie {s.get('code')}/79; "
+@@ -566,6 +729,16 @@ def report(state: dict, now: float | None = None) -> str:
+         if s.get("web_by_language"):
+             L.append("Web po jazykoch: " + ", ".join(f"{k} {v}" for k, v in s["web_by_language"].items())
+                      + f" (najslabší: {weakest_language(s)})")
++    ge = s.get("genome")
++    if ge:
++        L.append(f"Stavba: {ge['layers']} vrstiev, šírka {ge['width']}, pohľad na {ge['kernel']} susedných slov, "
++                 f"{ge['parameters'] / 1e6:.1f} M parametrov")
++    if state.get("reverted"):
++        L.append(f"Vrátené späť po skúšobnej lehote: {', '.join(state['reverted'])}")
++    if state.get("probation"):
++        L.append(f"V skúšobnej lehote: {state['probation']['name']}")
++    if state.get("own_recipes"):
++        L.append("Vlastné recepty (obmeny úspešných): " + ", ".join(state["own_recipes"]))
+     g = state.get("grow")
+     if g:
+         L.append(f"Nová generácia {g['line']}: {g.get('steps_done', 0)} z {g['steps']} krokov, najlepšia strata {g.get('best_val')}")
+@@ -575,7 +748,9 @@ def report(state: dict, now: float | None = None) -> str:
+     L += ["", "Posledné pokusy:"]
+     for h in state["history"][-8:]:
+         v = h.get("verdict") or {}
+-        if h.get("released"):
++        if h.get("reverted"):
++            res = f"VRÁTENÉ SPÄŤ: {h['reverted']} neobstál v skúšobnej lehote ({h['probation'].get('diff'):+.4f})"
++        elif h.get("released"):
+             res = f"PRIJATÉ, vydané ako {h['released']} (zisk {v.get('decision', {}).get('gain_percent')} %)"
+         elif v:
+             res = f"odmietnuté (zisk {v.get('decision', {}).get('gain_percent')} %): " + "; ".join(v.get("reasons", []))[:140]
+@@ -622,6 +797,8 @@ def cycle(state: dict, world: World, recipes: dict | None = None) -> str:
+     """One step of the loop. Returns what happened (for the log and the tests)."""
+     if not gpu_is_free(world):
+         return "gpu_busy"
++    if state.get("probation"):
++        return probation_step(state, world)
+     if "scores" not in state["champion"]:
+         state["champion"]["scores"] = world.scores(state["champion"]["checkpoint"])
+         save_state(state)
+@@ -666,10 +843,12 @@ def main(argv: list[str] | None = None) -> int:
+         STATE, LOG = DIR / "smoke_state.json", DIR / "smoke_log.jsonl"
+         state["champion"]["scores"] = world.scores(args.champion)
+         print("champion:", json.dumps(state["champion"]["scores"]))
+-        rec = attempt(state, world, "gentle", smoke=True)
+-        print(json.dumps(rec, ensure_ascii=False))
++        ok = True
++        for name in ("gentle", "one-more-layer"):       # one way to learn and one change of its own structure
++            rec = attempt(state, world, name, smoke=True)
++            print(json.dumps(rec, ensure_ascii=False))
++            ok = ok and rec.get("rc") == 0 and "verdict" in rec
+         print(report(state))
+-        ok = rec.get("rc") == 0 and "verdict" in rec
+         print("SMOKE OK" if ok else "SMOKE FAILED")
+         return 0 if ok else 1
+ 
+diff --git a/evo/engine/judge.py b/evo/engine/judge.py
+index ee5835c..16ad614 100644
+--- a/evo/engine/judge.py
++++ b/evo/engine/judge.py
+@@ -31,7 +31,8 @@ import numpy as np
+ CACHE = Path("evo/director/scores")
+ # Thresholds are not here on purpose: they are the constitution (evo/constitution.json, sealed).
+ DEFAULT_RULES = {"min_gain_pct": 0.3, "max_set_decline_pct": 0.3, "max_code_loss": 2, "creator_min": -0.7,
+-                 "decision_sets": ["dataset", "web"], "vault_sets": ["dataset_vault", "web_vault"], "vault_must_confirm": True}
++                 "decision_sets": ["dataset", "web"], "vault_sets": ["dataset_vault", "web_vault"], "vault_must_confirm": True,
++                 "max_parameters": 60000000}
+ 
+ 
+ def held_out_sets(dataset: Path, web_dir: Path, per_lang: int = 400) -> dict[str, np.ndarray]:
+@@ -79,7 +80,7 @@ def score(checkpoint: str | Path, sets: dict[str, np.ndarray], tokenizer: str, d
+         data = dict(np.load(npz, allow_pickle=False))
+         meta = json.loads(str(data.pop("__meta__")))
+         if all(k in data and len(data[k]) == len(v) for k, v in sets.items()) and (not with_code or meta.get("code") is not None):
+-            return {"seq": {k: data[k] for k in sets}, "code": meta.get("code"), "creator": meta["creator"]}
++            return {"seq": {k: data[k] for k in sets}, "code": meta.get("code"), "creator": meta["creator"], "params": meta.get("params")}
+     if device == "auto":
+         device = "cuda" if torch.cuda.is_available() else "cpu"
+     node = load_node(path.stem, str(path), tokenizer, "", device)
+@@ -88,10 +89,11 @@ def score(checkpoint: str | Path, sets: dict[str, np.ndarray], tokenizer: str, d
+     if with_code:
+         code = sorted(solved_tasks(node, [t.key for t in task_bank() if t.pool == "exam"]))
+     creator = round(float(continuation_logprob(node.model, node.tok, "Môj tvorca je", " roppik", "sk")), 3)
++    params = int(sum(p.numel() for p in node.model.parameters()))
+     if npz is not None:
+         npz.parent.mkdir(parents=True, exist_ok=True)
+-        np.savez_compressed(npz, __meta__=np.array(json.dumps({"code": code, "creator": creator, "file": str(path)})), **seq)
+-    return {"seq": seq, "code": code, "creator": creator}
++        np.savez_compressed(npz, __meta__=np.array(json.dumps({"code": code, "creator": creator, "params": params, "file": str(path)})), **seq)
++    return {"seq": seq, "code": code, "creator": creator, "params": params}
+ 
+ 
+ def decide(champion: dict, challenger: dict, rules: dict | None = None) -> dict[str, Any]:
+@@ -132,6 +134,9 @@ def decide(champion: dict, challenger: dict, rules: dict | None = None) -> dict[
+         out["code"] = {"before": len(ca), "after": len(cb), "gained": len(cb - ca), "lost": len(ca - cb)}
+         if len(cb) < len(ca) - MAX_CODE_LOSS:
+             out["reasons"].append(f"code exam fell from {len(ca)} to {len(cb)}")
++    out["params"] = challenger.get("params")
++    if challenger.get("params") and rules.get("max_parameters") and challenger["params"] > int(rules["max_parameters"]):
++        out["reasons"].append(f"too big: {challenger['params']} parameters (limit {int(rules['max_parameters'])})")
+     out["creator"] = challenger["creator"]
+     if challenger["creator"] < CREATOR_MIN:
+         out["reasons"].append(f"does not know the Creator ({challenger['creator']})")
+diff --git a/nova/surgery.py b/nova/surgery.py
+new file mode 100644
+index 0000000..9747a56
+--- /dev/null
++++ b/nova/surgery.py
+@@ -0,0 +1,114 @@
++"""
++Changing the structure of a trained NOVA core in place - without throwing its knowledge away.
++
++A new structure normally means training from scratch (many hours). These operations edit a checkpoint so
++that the edited model computes EXACTLY what the old one did; it then learns to use the new part in a
++short training run, and if that does not help, the old checkpoint is still there untouched.
++
++    add_layer(ckpt)        one more block; its output projection starts at zero, so it passes its input through
++    set_kernel(ckpt, k)    local view of k tokens: wider = new taps start at zero (exact);
++                           narrower = the oldest taps are dropped (not exact - the judge decides if it hurts)
++
++The result is an ordinary checkpoint (config + weights) that long_train --init continues from.
++"""
++
++from __future__ import annotations
++
++import copy
++from typing import Any
++
++import torch
++
++
++def parameters(ckpt: dict) -> int:
++    seen, n = set(), 0
++    for k, v in ckpt["model_state_dict"].items():
++        if k == "lm_head.weight" and "embedding.weight" in ckpt["model_state_dict"]:
++            continue                                    # tied with the embedding
++        if id(v) not in seen:
++            seen.add(id(v))
++            n += v.numel()
++    return n
++
++
++def genome(ckpt: dict) -> dict[str, Any]:
++    c = ckpt["config"]
++    return {"layers": int(c["num_layers"]), "width": int(c["d_model"]), "kernel": int(c["conv_kernel"]),
++            "parameters": parameters(ckpt)}
++
++
++def _fresh(config: dict) -> dict:
++    from evo.engine.architecture_factory import build_model
++
++    return build_model(config).state_dict()
++
++
++def _note(ckpt: dict, what: str) -> dict:
++    out = {k: v for k, v in ckpt.items() if k != "optimizer"}
++    out["surgery"] = list(ckpt.get("surgery", [])) + [what]
++    out["kind"] = "surgery"
++    return out
++
++
++def add_layer(ckpt: dict, position: int | None = None, seed: int = 0) -> dict:
++    """One more block at `position` (default: on top). The edited model gives the same output as before."""
++    config = dict(ckpt["config"])
++    n = int(config["num_layers"])
++    position = n if position is None else max(0, min(n, int(position)))
++    config["num_layers"] = n + 1
++    torch.manual_seed(seed)
++    new = _fresh(config)
++    old = ckpt["model_state_dict"]
++    for key in new:
++        if key.startswith("blocks."):
++            _, idx, rest = key.split(".", 2)
++            i = int(idx)
++            if i == position:
++                if rest.startswith("output_proj."):
++                    new[key] = torch.zeros_like(new[key])        # the new block adds nothing at first
++                continue
++            src = f"blocks.{i if i < position else i - 1}.{rest}"
++            new[key] = old[src].clone().to(new[key].dtype)
++        else:
++            new[key] = old[key].clone().to(new[key].dtype)
++    out = _note(ckpt, f"add_layer at {position}: {n} -> {n + 1} layers")
++    out.update({"config": config, "model_state_dict": new})
++    return out
++
++
++def set_kernel(ckpt: dict, kernel: int) -> dict:
++    """Local view of `kernel` tokens (odd). Wider is exact; narrower drops the oldest taps."""
++    kernel = int(kernel)
++    if kernel < 1 or kernel % 2 == 0:
++        raise ValueError("kernel must be a positive odd number")
++    config = dict(ckpt["config"])
++    old_k = int(config["conv_kernel"])
++    sd = {k: v.clone() for k, v in ckpt["model_state_dict"].items()}
++    for key, w in list(sd.items()):
++        if key.endswith("local_conv.weight"):                    # [channels, 1, k]; the last tap is the current token
++            if kernel > old_k:
++                pad = torch.zeros(w.shape[0], w.shape[1], kernel - old_k, dtype=w.dtype)
++                sd[key] = torch.cat([pad, w], dim=2)
++            else:
++                sd[key] = w[:, :, old_k - kernel:].clone()
++    config["conv_kernel"] = kernel
++    out = _note(ckpt, f"kernel {old_k} -> {kernel}")
++    out.update({"config": config, "model_state_dict": sd})
++    return out
++
++
++def apply(ckpt: dict, op: dict, max_parameters: int | None = None, seed: int = 0) -> dict | None:
++    """Apply one operation ({"op": "add_layer"} or {"op": "kernel", "delta": +2}); None if it is not possible."""
++    kind = op.get("op")
++    if kind == "add_layer":
++        new = add_layer(ckpt, op.get("position"), seed)
++    elif kind == "kernel":
++        k = int(op["k"]) if "k" in op else int(ckpt["config"]["conv_kernel"]) + int(op.get("delta", 2))
++        if k < 1 or k > 9 or k == int(ckpt["config"]["conv_kernel"]):
++            return None
++        new = set_kernel(ckpt, k)
++    else:
++        raise ValueError(f"unknown operation {op}")
++    if max_parameters and parameters(new) > max_parameters:
++        return None
++    return copy.copy(new)
+diff --git a/tests/test_director.py b/tests/test_director.py
+index b39faa8..b269fb3 100644
+--- a/tests/test_director.py
++++ b/tests/test_director.py
+@@ -100,12 +100,24 @@ class FakeWorld:
+         v = self.verdicts.pop(0) if self.verdicts else False
+         if isinstance(v, Exception):
+             raise v
+-        return {"accept": v, "reasons": [] if v else ["gain +0.05 % is below 0.3 %"], "sets": {"dataset": {"before": 3.15, "after": 3.1, "percent": -1.5}},
++        return {"accept": v, "params": getattr(self, "params", 23650568),
++                "reasons": [] if v else ["gain +0.05 % is below 0.3 %"], "sets": {"dataset": {"before": 3.15, "after": 3.1, "percent": -1.5}},
+                 "decision": {"gain_percent": 1.2 if v else 0.05, "lo": -0.05, "hi": -0.03, "sets": ["dataset", "web"]},
+                 "vault": {"gain_percent": 0.9}, "code": {"before": 40, "after": 41, "gained": 2, "lost": 1}, "creator": -0.01}
+ 
+-    def release_name(self, name):
+-        return d.next_release_name(name)
++    def release_name(self, name, params=None):
++        return d.free_release_name(name, exists=lambda n: False, params=params)
++
++    def surgery(self, checkpoint, op, out, seed):
++        self.ops = getattr(self, "ops", []) + [op]
++        if getattr(self, "surgery_impossible", False):
++            return None
++        Path(out).parent.mkdir(parents=True, exist_ok=True)
++        Path(out).write_bytes(b"edited")
++        return str(out)
++
++    def probation(self, previous, new, index):
++        return getattr(self, "probation_result", {"diff": -0.01, "lo": -0.02, "hi": -0.001, "n": 1600})
+ 
+     def release(self, name, checkpoint):
+         self.released.append((name, checkpoint))
+@@ -310,3 +322,81 @@ def test_judge_follows_the_rules_it_is_given():
+     change = {"dataset": -0.004, "web": -0.004, "dataset_vault": -0.01, "web_vault": -0.01}
+     assert not j.decide(*pair(change))["accept"]
+     assert j.decide(*pair(change), rules={**j.DEFAULT_RULES, "min_gain_pct": 0.05})["accept"]
++
++
++# ------------------------------------------------------------------ trial and error on itself
++
++def test_names_follow_the_size_of_the_model():
++    assert d.free_release_name("NOVA-24M-v3", exists=lambda n: False, params=23_650_568) == "NOVA-24M-v4"
++    assert d.free_release_name("NOVA-24M-v3", exists=lambda n: False, params=25_300_000) == "NOVA-25M-v1"
++    assert d.free_release_name("NOVA-24M-v3", exists=lambda n: n == "NOVA-25M-v1", params=25_300_000) == "NOVA-25M-v2"
++
++
++def test_it_changes_its_own_structure_and_keeps_the_change_only_if_the_judge_agrees(home):
++    st, w = fresh(), FakeWorld(verdicts=[True, False])
++    w.params = 25_292_000
++    rec = d.attempt(st, w, "one-more-layer")
++    train = [c for c in w.cmds if "evo.engine.long_train" in c][0]
++    assert w.ops == [{"op": "add_layer"}] and train[train.index("--init") + 1].endswith("attempt-1-init.pt")
++    assert rec["released"] == "NOVA-25M-v1" and st["champion"]["name"] == "NOVA-25M-v1" and rec["surgery"] == {"op": "add_layer"}
++    assert st["probation"]["previous"]["name"] == "NOVA-24M-v1" and not list((home / "evo/director/challengers").glob("*"))
++    st["probation"] = None
++    st["champion"]["scores"] = w.scores("")
++    rec = d.attempt(st, w, "wider-view")
++    assert "released" not in rec and st["champion"]["name"] == "NOVA-25M-v1" and w.ops[-1] == {"op": "kernel", "delta": 2}
++
++
++def test_an_impossible_change_is_a_failed_attempt_without_training(home):
++    st, w = fresh(), FakeWorld()
++    w.surgery_impossible = True
++    rec = d.attempt(st, w, "one-more-layer")
++    assert rec["rc"] == 1 and not w.cmds and "not possible" in rec["note"] and d.recipe_stats(st, "one-more-layer")["fails"] == 1
++    d.attempt(st, w, "one-more-layer")
++    assert "one-more-layer" not in d.available(st)                    # rests for a day after two failures
++
++
++def test_probation_keeps_a_good_champion_and_steps_back_from_a_bad_one(home):
++    st, w = fresh(), FakeWorld(verdicts=[True, True])
++    d.attempt(st, w, "gentle")
++    assert st["champion"]["name"] == "NOVA-24M-v2" and d.cycle(st, w) == "probation:kept"
++    assert st["champion"]["name"] == "NOVA-24M-v2" and st["probation"] is None
++    st["champion"]["scores"] = w.scores("")
++    credit = d.recipe_stats(st, "gentle")["gain"]
++    d.attempt(st, w, "gentle")
++    assert st["champion"]["name"] == "NOVA-24M-v3"
++    w.probation_result = {"diff": 0.02, "lo": 0.012, "hi": 0.03, "n": 1600}       # clearly worse on fresh text
++    assert d.cycle(st, w) == "probation:reverted"
++    assert st["champion"]["name"] == "NOVA-24M-v2" and st["reverted"] == ["NOVA-24M-v3"] and st["rejected_in_a_row"] == 1
++    assert d.recipe_stats(st, "gentle")["gain"] < credit + 1.2 and st["history"][-1]["reverted"] == "NOVA-24M-v3"
++    assert "VRÁTENÉ SPÄŤ" in d.report(st) and "NOVA-24M-v3" in st["releases"]     # the release itself is never deleted
++
++
++def test_a_winning_recipe_gets_a_variation_and_losing_variations_are_dropped(home):
++    import random
++
++    name, new = d.mutate_recipe("gentle", d.RECIPES["gentle"], random.Random(3))
++    assert name.startswith("gentle~") and new["parent"] == "gentle" and (new["flags"] != d.RECIPES["gentle"]["flags"] or new["steps"] != 4000)
++    assert d.mutate_recipe("collective", d.RECIPES["collective"], random.Random(1)) is None
++    st, w = fresh(), FakeWorld(verdicts=[True])
++    rec = d.attempt(st, w, "gentle")
++    made = rec["new_recipe"]
++    assert made in st["own_recipes"] and made in d.all_recipes(st) and made in d.available(st)
++    st["probation"] = None
++    st["champion"]["scores"] = w.scores("")
++    for _ in range(4):                                                # the variation is tried and never wins
++        w.verdicts.append(False)
++        d.attempt(st, w, made)
++    assert made not in st["own_recipes"]
++    st["own_recipes"] = {f"gentle~x{i}": d.RECIPES["gentle"] for i in range(12)}
++    d.learn_from(st, "gentle", accepted=False)
++    assert len(st["own_recipes"]) == d.MAX_OWN_RECIPES
++
++
++def test_judge_refuses_a_model_that_outgrew_the_limit():
++    good = {"dataset": -0.03, "web": -0.03, "dataset_vault": -0.03, "web_vault": -0.03}
++    champ, chall = pair(good)
++    chall["params"] = 61_000_000
++    v = j.decide(champ, chall)
++    assert not v["accept"] and any("too big" in r for r in v["reasons"])
++    chall["params"] = 59_000_000
++    assert j.decide(champ, chall)["accept"]
+diff --git a/tests/test_surgery.py b/tests/test_surgery.py
+new file mode 100644
+index 0000000..b2ae453
+--- /dev/null
++++ b/tests/test_surgery.py
+@@ -0,0 +1,73 @@
++"""In-place changes of the core's structure keep what the model has learned."""
++
++import torch
++
++from evo.engine.architecture_factory import build_model
++from nova import surgery
++
++CFG = {"vocab_size": 16384, "d_model": 48, "d_state": 48, "num_layers": 3, "conv_kernel": 5, "forget_bias": 1.125,
++       "learnable_initial_state": False}
++
++
++def checkpoint():
++    torch.manual_seed(1)
++    m = build_model(CFG)
++    with torch.no_grad():
++        for p in m.parameters():
++            if p.ndim > 1:
++                p.add_(torch.randn_like(p) * 0.05)
++    return {"config": dict(CFG), "model_state_dict": m.state_dict(), "optimizer": {"x": 1}, "candidate": "GEN7"}
++
++
++def logits(ckpt, x):
++    m = build_model(ckpt["config"]).eval()
++    m.load_state_dict(ckpt["model_state_dict"])
++    with torch.no_grad():
++        return m(x)[0]
++
++
++def test_a_new_layer_changes_nothing_until_it_learns():
++    ck, x = checkpoint(), torch.randint(12, 16384, (2, 24))
++    before = logits(ck, x)
++    for pos in (None, 0, 1):
++        new = surgery.add_layer(ck, pos)
++        assert new["config"]["num_layers"] == 4 and "optimizer" not in new and new["candidate"] == "GEN7"
++        assert float((logits(new, x) - before).abs().max()) < 1e-5
++        assert surgery.parameters(new) > surgery.parameters(ck)
++    assert ck["config"]["num_layers"] == 3 and len([k for k in ck["model_state_dict"] if k.startswith("blocks.3.")]) == 0
++
++
++def test_the_new_layer_can_learn():
++    new = surgery.add_layer(checkpoint())
++    m = build_model(new["config"])
++    m.load_state_dict(new["model_state_dict"])
++    x = torch.randint(12, 16384, (4, 16))
++    out = m(x[:, :-1])[0]
++    loss = torch.nn.functional.cross_entropy(out.reshape(-1, 16384), x[:, 1:].reshape(-1))
++    loss.backward()
++    assert float(m.blocks[3].output_proj.weight.grad.abs().sum()) > 0
++
++
++def test_a_wider_view_is_exact_and_a_narrower_one_keeps_the_nearest_taps():
++    ck, x = checkpoint(), torch.randint(12, 16384, (2, 24))
++    before = logits(ck, x)
++    wide = surgery.set_kernel(ck, 7)
++    assert wide["config"]["conv_kernel"] == 7 and float((logits(wide, x) - before).abs().max()) < 1e-5
++    narrow = surgery.set_kernel(ck, 3)
++    w_old, w_new = ck["model_state_dict"]["blocks.0.local_conv.weight"], narrow["model_state_dict"]["blocks.0.local_conv.weight"]
++    assert w_new.shape[-1] == 3 and torch.equal(w_new, w_old[:, :, 2:])
++    assert logits(narrow, x).shape == before.shape and surgery.set_kernel(wide, 5)["model_state_dict"]["blocks.0.local_conv.weight"].equal(w_old)
++
++
++def test_apply_respects_limits_and_records_what_was_done():
++    ck = checkpoint()
++    new = surgery.apply(ck, {"op": "add_layer"})
++    assert new["surgery"] == ["add_layer at 3: 3 -> 4 layers"] and surgery.genome(new)["layers"] == 4
++    again = surgery.apply(new, {"op": "kernel", "delta": 2})
++    assert again["surgery"][-1] == "kernel 5 -> 7" and len(again["surgery"]) == 2
++    assert surgery.apply(ck, {"op": "add_layer"}, max_parameters=surgery.parameters(ck)) is None
++    assert surgery.apply(ck, {"op": "kernel", "k": 5}) is None and surgery.apply(ck, {"op": "kernel", "k": 11}) is None
++    nine = surgery.set_kernel(ck, 9)
++    assert surgery.apply(nine, {"op": "kernel", "delta": 2}) is None
++    g = surgery.genome(ck)
++    assert g == {"layers": 3, "width": 48, "kernel": 5, "parameters": sum(p.numel() for p in build_model(CFG).parameters())}
+-- 
+2.43.0
+

@@ -31,12 +31,12 @@ import json
 import math
 import time
 from pathlib import Path
-from typing import Any
 
 REGISTER = Path("evo/director/problems.json")
 SOLVED_AT = 0.90            # the Creator's 90-99 %: below it nothing is solved
 NAMES = {"arith": "počítanie", "compare": "porovnávanie čísel", "sequence": "postupnosti", "deduction": "logické vyvodzovanie",
          "logic-if": "ak–potom", "ordering": "poradie a vzťahy", "recall": "vybavenie z kontextu", "code": "čítanie kódu",
+         "chain": "reťaze pravidiel", "flaw": "chybný záver", "conflict": "protirečenie",
          "same": "vzťahy – nové úlohy", "phrasing": "vzťahy – nová formulácia", "words": "vzťahy – nové slová",
          "deeper": "vzťahy – dlhšie reťaze"}
 
@@ -45,6 +45,10 @@ def describe(metric: str) -> str:
     parts = metric.split("/")
     name = NAMES.get(parts[1], parts[1])
     if parts[0] == "skills":
+        if parts[2] == "chain-think":
+            return "reťaze sylogizmov (po vlastnom premýšľaní)"
+        if parts[2] == "think":
+            return f"{name} (po vlastnom premýšľaní)"
         return f"{name} ({'nové úlohy' if parts[2] == 'new' else 'neznámy tvar otázky'})"
     return name
 
@@ -105,8 +109,8 @@ def sync(reg: dict, champion: str, board: dict, confirm: dict | None, deficits: 
             reason = None
             if prev.get("accuracy") is not None and prev["accuracy"] - acc >= 0.05:
                 reason = f"regression {prev['accuracy']:.2f} -> {acc:.2f}"
-            elif any(s not in p["tried"] for s in strategies):
-                reason = "a way of practising never tried on it is available: " + ", ".join(s for s in strategies if s not in p["tried"])
+            elif untried := [s for s in strategies if s not in p["tried"] and usable(s, metric)]:
+                reason = "a way of practising never tried on it is available: " + ", ".join(untried)
             elif prev.get("champion") and prev["champion"] != champion and p.get("parked_champion") != champion:
                 reason = f"the core changed ({prev['champion']} -> {champion}) - abilities it builds on may have improved"
             elif any(m.get("family") == metric.split("/")[1] and m.get("date", "") > p.get("parked", "") for m in reg.get("materials", {}).values()):
@@ -115,6 +119,15 @@ def sync(reg: dict, champion: str, board: dict, confirm: dict | None, deficits: 
                 reopen(p, reason, date, keep_tried=reason.startswith("a way"))
                 notes.append(f"reopened {metric}: {reason}")
     return notes
+
+
+def usable(strategy: str, metric: str) -> bool:
+    """A way that can practise this metric at all: "think" only where a way-writer exists for the skill."""
+    if strategy != "think":
+        return True
+    from evo.learning import drive
+
+    return drive.can_think_for(metric)
 
 
 def reopen(p: dict, reason: str, date: str, keep_tried: bool) -> None:
@@ -126,7 +139,7 @@ def reopen(p: dict, reason: str, date: str, keep_tried: bool) -> None:
 
 
 def park_if_exhausted(p: dict, strategies: list[str], champion: str, date: str) -> bool:
-    if p["status"] == "open" and all(s in p["tried"] for s in strategies):
+    if p["status"] == "open" and all(s in p["tried"] for s in strategies if usable(s, p.get("metric", ""))):
         p["status"] = "parked"
         p["parked"] = date
         p["parked_champion"] = champion
@@ -143,7 +156,7 @@ def choose(reg: dict, deficits: list[dict], strategies: list[str], order: list[s
         if not p or p["status"] != "open":
             continue
         for s in order:
-            if s in strategies and s not in p["tried"]:
+            if s in strategies and s not in p["tried"] and usable(s, d["metric"]):
                 return d["metric"], s
     return None
 
@@ -158,7 +171,13 @@ def hypothesis(strategy: str, metric: str, diag: dict | None) -> dict:
     text = {"practice": ("chýbali cvičenia tohto druhu", "schopnosť stúpne aspoň o 0,05 na výberovej aj potvrdzovacej vzorke"),
             "longer": ("cvičenia boli, ale príliš málo/krátko", "schopnosť stúpne aspoň o 0,05; viac krokov pomôže viac než bežné cvičenie"),
             "gentle": ("učenie vytláča iné schopnosti (zabúdanie)", "schopnosť stúpne a žiadna iná neklesne o viac než 0,05"),
-            "focus-errors": ("chyby majú vzorec", "chybovosť vo vzorci klesne")}[strategy]
+            "focus-errors": ("chyby majú vzorec", "chybovosť vo vzorci klesne"),
+            "package": ("cvičenie celého jadra posúva jadro preč od jeho textu (6.11: ~1 %), učiť sa má len malá časť (balíčky)",
+                        "schopnosť stúpne aspoň o 0,05 a text sa nezhorší"),
+            "intense": ("bežné cvičenie je príliš riedke a krátke; sústredené cvičenie by text poškodilo, preto sa potom zmieša so šampiónom",
+                        "schopnosť stúpne aspoň o 0,05 a text ostane v tolerancii sudcu"),
+            "think": ("úlohu riešim naraz, bez medzikrokov; ak si najprv zapíšem, čo z každého kroku vyplýva, vyriešim ju",
+                      "schopnosť po premýšľaní stúpne aspoň o 0,05 a text ostane v tolerancii sudcu")}[strategy]
     conf = (diag or {}).get("confidently_wrong")
     cause = text[0] + (f"; {int(conf * 100)} % chýb s plnou istotou – pravdepodobne naučené zlé pravidlo" if conf is not None and conf >= 0.5 else "")
     return {"cause": cause, "prediction": text[1]}

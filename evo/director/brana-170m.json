@@ -1,0 +1,42 @@
+{
+ "testy": {
+  "T4_hlbka0": {
+   "presiel": true,
+   "kedy": "2026-12-08 21:09",
+   "zdroj": "noc 2, d0/forma1 300 novych (22 000 000+)",
+   "jadro_samo": "300/300",
+   "hranica": ">=297"
+  },
+  "T6_overovac": {
+   "presiel": true,
+   "kedy": "2026-12-08 21:09",
+   "zdroj": "noc 2, d1/forma1 300 novych",
+   "zmeny": 31,
+   "ziskane": 31,
+   "stratene": 0,
+   "p": 5e-10,
+   "hlbka0": "300->300"
+  },
+  "T1_sudca": {
+   "presiel": false,
+   "kedy": "2026-12-08 22:06",
+   "zdroj": "job 2174/2175, celá batéria sudcu, 170M vs v61",
+   "horsie_metriky": 26,
+   "lepsie_metriky": []
+  },
+  "T2_kotvy": {
+   "presiel": false,
+   "kedy": "2026-12-08 22:06",
+   "kotvy": {
+    "deduction/think": {
+     "170M": 0.81,
+     "v61": 0.956
+    },
+    "recall/form": {
+     "170M": 0.3,
+     "v61": 0.335
+    }
+   }
+  }
+ }
+}

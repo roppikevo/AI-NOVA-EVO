@@ -155,12 +155,14 @@ def test_names_and_commands():
 def test_choose_tries_everything_then_prefers_what_worked_and_rests_what_fails():
     st = fresh()
     order = []
-    for _ in range(len(d.RECIPES)):
+    plain = [n for n, r in d.RECIPES.items() if not r.get("needs_lookup")
+             and not (r.get("needs_material") and not (Path(r["material"]) / "material.jsonl").exists())]   # the champion has no lookup block
+    for _ in range(len(plain)):
         n = d.choose(st, now=1000.0)
         order.append(n)
         d.record(st, n, 1.0 if n == "gentle" else 0.0, failed=False, now=1000.0)
         st["history"].append({"recipe": n})
-    assert sorted(order) == sorted(d.RECIPES)
+    assert sorted(order) == sorted(plain)
     st["history"] = []
     assert d.choose(st, now=1000.0) == "gentle"
     d.record(st, "code", 0, failed=True, now=1000.0)
@@ -225,6 +227,7 @@ def test_plateau_starts_the_next_generation_and_a_better_one_takes_over(home):
     assert d.cycle(st, w) == "grow"
     assert st["champion"]["name"] == "NOVA-53M-v1" and st["grow"] is None and st["grown"] == ["NOVA-53M"] and st["rejected_in_a_row"] == 0
     st["champion"]["scores"] = w.scores("")
+    assert d.cycle(st, w).startswith("probation:")     # the new generation is on probation like every champion
     st["rejected_in_a_row"] = d.PLATEAU            # nothing bigger left: learning attempts go on
     assert d.cycle(st, w).startswith("attempt:")
 
@@ -917,7 +920,7 @@ class AbilityWorld(FakeWorld):
         self.champ_board, self.chall_boards, self.abilities_seen = champ_board, list(chall_boards), []
 
     def abilities(self, checkpoint, name, role="challenger", sample="select"):
-        if role == "confirm":
+        if role in ("confirm", "replicate"):
             return None
         if role == "champion":
             from evo.engine import abilities as A
@@ -943,18 +946,19 @@ def test_a_weak_ability_gets_verified_practice_judged_with_the_abilities_and_fai
     monkeypatch.setattr(d, "gpu_is_free", lambda w: True)
     monkeypatch.setattr("evo.learning.drive.build_material", lambda targets, strategy, root=None, seed=0, **kw: Path(f"data/drive_v1/{strategy}"))
     champ = _board({"skills/ordering/new": 0.3, "skills/compare/new": 0.97, "rulelab/deeper": 0.97})
-    w = AbilityWorld(champ, [champ, champ, champ, champ], verdicts=[False, False, False, False])
+    w = AbilityWorld(champ, [champ] * 6, verdicts=[False] * 6)
     st = fresh()
-    whats = [d.cycle(st, w) for _ in range(4)]
+    monkeypatch.setattr(d, "TEXT_EVERY", 99)              # the text turn is tested on its own below
+    whats = [d.cycle(st, w) for _ in range(6)]
     drives = [x for x in whats if x.startswith("drive:")]
-    assert len(drives) == 3 and len(set(drives)) == 3                       # practice, longer, gentle - each once
-    assert all("ordering" in x for x in drives) and not whats[3].startswith("drive:")
+    assert len(drives) == 5 and len(set(drives)) == 5     # practice, longer, gentle, package, intense - each once
+    assert all("ordering" in x for x in drives) and not whats[5].startswith("drive:")
     assert w.abilities_seen[0] is not None and "better" in w.abilities_seen[0]
     train = next(c for c in w.cmds if "--out-checkpoint" in c)
     assert train[train.index("--focus") + 1].startswith("dir:data/drive_v1/")
     events = [json.loads(l) for l in (home / "evo/director/log.jsonl").read_text().splitlines()]
     assert any(e["event"] == "drive_exhausted" for e in events)
-    assert [e["strategy"] for e in events if e["event"] == "drive"] == ["practice", "longer", "gentle"]
+    assert [e["strategy"] for e in events if e["event"] == "drive"] == ["practice", "longer", "gentle", "package", "intense"]
 
 
 def test_a_crashed_practice_run_may_be_tried_again_once(home, monkeypatch):
@@ -987,3 +991,500 @@ def test_a_new_generation_gets_its_recipe_and_is_judged_on_the_abilities_too(hom
     rec = d.grow_step(st, w, ladder=ladder)
     assert w.abilities_seen and w.abilities_seen[-1] is not None             # the judge saw the abilities
     assert rec.get("released") == "NOVA8-88M-v3-v1" and "abilities_raw" in rec
+    assert st["probation"]["name"] == "NOVA8-88M-v3-v1" and st["probation"]["previous"]["name"] != "NOVA8-88M-v3-v1"
+
+
+def test_a_generation_asked_for_now_goes_before_the_drive(home, monkeypatch):
+    monkeypatch.setattr(d, "gpu_is_free", lambda w: True)
+    called = []
+    monkeypatch.setattr(d, "drive_step", lambda st, w: called.append(1) or "drive:x")
+    champ = _board({"skills/ordering/new": 0.3})
+    w = AbilityWorld(champ, [champ])
+    st = fresh()
+    st["champion"]["scores"] = w.scores("")
+    (home / "evo/director").mkdir(parents=True, exist_ok=True)
+    (home / "evo/director/ladder.json").write_text(json.dumps([{"line": "NOVA8-88M-v3", "override": {"d_model": 832}, "steps": 1000, "now": True}]))
+    assert d.cycle(st, w) == "grow" and not called and st["grow"]["line"] == "NOVA8-88M-v3"
+
+
+def test_while_a_generation_trains_logic_the_core_and_practice_take_turns_between_segments(home, monkeypatch):
+    monkeypatch.setattr(d, "gpu_is_free", lambda w: True)
+    seen = []
+
+    def fake_drive(st, w, only=None, author=None):
+        seen.append(("logic" if only and only("skills/ordering/new") and not only("skills/arith/new")
+                     else "practice" if only else author))
+        return "drive:x"
+    monkeypatch.setattr(d, "drive_step", fake_drive)
+    champ = _board({"skills/ordering/new": 0.3})
+    w = AbilityWorld(champ, [champ])
+    st = fresh()
+    st["champion"]["scores"] = w.scores("")
+    (home / "evo/director").mkdir(parents=True, exist_ok=True)
+    (home / "evo/director/ladder.json").write_text(json.dumps([{"line": "NOVA8-88M-v3", "override": {"d_model": 832}, "steps": 1000, "now": True}]))
+    whats = [d.cycle(st, w) for _ in range(8)]
+    assert whats[0] == "grow" and whats[2] == "grow" and whats[4] == "grow" and whats[6] == "grow"
+    assert [x.split(":")[1] for x in whats[1::2]] == ["logic", "core", "practice", "text"]
+    assert seen == ["logic", "core-structured", "practice"]
+    assert whats[7].startswith("rotation:text:attempt:")
+
+
+def test_an_abilities_measurement_that_runs_out_of_card_memory_is_tried_again_then_on_the_cpu(home, monkeypatch):
+    w = object.__new__(d.World)
+    w.dataset = home
+    calls = []
+
+    def run(cmd, timeout_h, nice=0):
+        calls.append(cmd[:2])
+        if cmd[1] == "CUDA_VISIBLE_DEVICES=":
+            out = Path(cmd[cmd.index("--out") + 1])
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(json.dumps({"skills/chain/new": {"accuracy": 0.3}}))
+            return 0, ""
+        return 1, "torch.OutOfMemoryError: CUDA out of memory"
+    w.run, w.sleep, w.release_gpu = run, (lambda s: None), (lambda: None)
+    assert w.abilities("x.pt", "c", role="challenger") == {"skills/chain/new": {"accuracy": 0.3}}
+    assert len(calls) == 3 and calls[2] == ["env", "CUDA_VISIBLE_DEVICES="]
+
+
+def test_a_push_that_hangs_or_fails_does_not_cost_an_accepted_release(tmp_path, monkeypatch):
+    """17.10: NOVA8-53M-v9 was released, the push to GitHub timed out and the exception threw the acceptance away."""
+    import subprocess as sp
+
+    from evo.engine import director as d
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(d, "OUTBOX", tmp_path / "outbox")      # the server has a real outbox and release backups
+    (tmp_path / "outbox").mkdir()
+    bk = tmp_path / "home" / "nova-evo-backups" / "releases"
+    bk.mkdir(parents=True)
+    (bk / "NOVA8-53M-v9.tar.gz").write_bytes(b"x")              # the copy for the Creator's PC is exercised too
+    monkeypatch.setattr(d.Path, "home", classmethod(lambda cls: tmp_path / "home"))
+    rel = Path("evo/releases/NOVA8-53M-v9")
+
+    class W(d.World):
+        def run(self, cmd, timeout_h, nice=0):
+            rel.mkdir(parents=True, exist_ok=True)
+            (rel / "nova_model_fp32.pt").write_bytes(b"x")
+            (rel / "nova_model.pt").write_bytes(b"x")
+            return 0, ""
+
+    calls = []
+    monkeypatch.setattr(d.subprocess, "run", lambda *a, **k: calls.append(a) or sp.CompletedProcess(a, 0))
+
+    def popen(cmd, *a, **k):
+        if "git push" in " ".join(cmd):
+            raise sp.TimeoutExpired("git push", 600)
+        return None                     # other background helpers (the copy for the Creator's PC) are not run here
+
+    monkeypatch.setattr(d.subprocess, "Popen", popen)
+    monkeypatch.setattr(d, "log_event", lambda e: calls.append(e))
+    out = W(Path("data")).release("NOVA8-53M-v9", "challenger.pt")
+    assert out == str(rel / "nova_model_fp32.pt")
+    assert any(isinstance(c, dict) and c.get("event") == "push_failed" for c in calls)
+    assert not any(c[0][:2] == ["git", "push"] for c in calls if isinstance(c, tuple))     # no blocking push left
+
+
+def test_without_a_generation_a_text_turn_comes_after_every_few_drive_turns(home, monkeypatch):
+    """19.10: after 88M only the drive ran, the text drifted to the whole tolerance and new abilities were refused."""
+    monkeypatch.setattr(d, "gpu_is_free", lambda w: True)
+    monkeypatch.setattr("evo.learning.drive.build_material", lambda targets, strategy, root=None, seed=0, **kw: Path(f"data/drive_v1/{strategy}"))
+    champ = _board({"skills/ordering/new": 0.3, "skills/compare/new": 0.97, "rulelab/deeper": 0.97})
+    w = AbilityWorld(champ, [champ] * 6, verdicts=[False] * 6)
+    st = fresh()
+    whats = [d.cycle(st, w) for _ in range(4)]
+    assert [x.startswith("drive:") for x in whats[:3]] == [True, True, True]
+    assert whats[3].startswith("rotation:text:attempt:")
+    assert st["drive_since_text"] == 0
+
+
+def test_a_drive_recipe_is_replayed_from_its_accepted_attempt_in_the_polish(tmp_path, monkeypatch):
+    """21.10: the 88M polish skipped every drive recipe of the champion (they are not kept among the recipes)."""
+    monkeypatch.chdir(tmp_path)
+    mat = Path("data/drive_v1/longer-rulelab-skills_flaw")
+    mat.mkdir(parents=True)
+    flags = {"--lr": "7e-5", "--extra-dirs": f"data/web_v1,{mat}", "--focus": f"dir:{mat}", "--focus-frac": "0.5"}
+    st = {"history": [{"attempt": 148, "recipe": "drive:longer:rulelab+flaw", "released": "NOVA8-53M-v13", "flags": flags, "steps": 12000},
+                      {"attempt": 149, "recipe": "drive:gentle:x", "flags": flags, "steps": 6000}]}
+    r = d.replay_recipe(st, "drive:longer:rulelab+flaw")
+    assert r == {"steps": 12000, "flags": flags, "replayed_from": 148}
+    assert d.replay_recipe(st, "drive:gentle:x") is None                 # never accepted: not part of any champion
+    mat.rmdir()
+    assert d.replay_recipe(st, "drive:longer:rulelab+flaw") is None      # its material is gone: cannot be replayed
+
+
+class SelfWorld(FakeWorld):
+    """The core writes `kept` tasks of its own."""
+    def __init__(self, kept, **kw):
+        super().__init__(**kw)
+        self.kept, self.self_calls = kept, []
+
+    def selfwrite(self, checkpoint, out, n, max_tries):
+        self.self_calls.append((checkpoint, n, max_tries))
+        out = Path(out)
+        out.mkdir(parents=True, exist_ok=True)
+        rows = [json.dumps({"lang": "sk", "prompt": f"Úloha {i}?", "text": "Áno.", "source": "selfwrite", "author": "core"}) for i in range(self.kept)]
+        (out / "material.jsonl").write_text("\n".join(rows) + "\n")
+        return {"kept": self.kept, "tries": 3 * self.kept, "yield": 0.33, "own_share": 0.9}
+
+
+def test_the_core_writes_its_own_practice_once_per_champion_and_the_judge_decides(home, monkeypatch):
+    """The Creator 21.10: the core must learn by itself - its own tasks from its own errors, checked from outside."""
+    monkeypatch.setattr("evo.learning.drive.build_material",
+                        lambda targets, strategy, root=None, seed=0, **kw: _replay(Path("data/drive_v1/replay")))
+    st, w = fresh(), SelfWorld(kept=300, verdicts=[False])
+    what = d.self_step(st, w)
+    assert what == "self:self:chain" and len(w.self_calls) == 1
+    train = next(c for c in w.cmds if "evo.learning.package_train" in c)     # 6.11: through packages
+    mix = train[train.index("--material") + 1]
+    rows = Path(mix, "material.jsonl").read_text().splitlines()
+    assert sum('"selfwrite"' in r for r in rows) == 300 and any('"replay"' in r for r in rows)   # own tasks + replay
+    ev = [json.loads(l) for l in d.LOG.read_text().splitlines()]
+    assert any(e["event"] == "self" and e["author"] == "core-self" and "help" in e for e in ev)
+    assert d.self_step(st, w) is None and len(w.self_calls) == 1            # once per champion
+
+
+def test_too_few_own_tasks_are_not_trained_on(home, monkeypatch):
+    st, w = fresh(), SelfWorld(kept=20)
+    assert d.self_step(st, w) is None
+    assert not any("--out-checkpoint" in c for c in w.cmds)
+    assert st["self_tried"][st["champion"]["name"]]["kept"] == 20
+
+
+def _replay(p):
+    p.mkdir(parents=True, exist_ok=True)
+    (p / "material.jsonl").write_text(json.dumps({"lang": "sk", "text": "x", "source": "replay"}) + "\n")
+    return p
+
+
+def test_an_ability_change_counts_only_if_the_replicate_sample_shows_it_too(home):
+    """The Creator 22.10: logic-if/form (at chance) swung 0.27-0.63 between nearly equal cores - a change counts only
+    if the independent replicate items show it in the same direction."""
+    st = fresh()
+    champ_rep = _board({"skills/logic-if/form": 0.5, "skills/flaw/new": 0.5}, seed=1)
+    chall_rep = _board({"skills/logic-if/form": 0.5, "skills/flaw/new": 0.95}, seed=1)   # flaw really up, logic-if same
+    chall_rep["skills/logic-if/form"] = champ_rep["skills/logic-if/form"]
+
+    class W(FakeWorld):
+        def abilities(self, checkpoint, name, role="challenger", sample="select"):
+            assert sample == "replicate"
+            return champ_rep if name == st["champion"]["name"] else chall_rep
+
+    cmp = {"better": ["skills/flaw/new"], "worse": ["skills/logic-if/form"], "metrics": {}}
+    out = d.replicate(st, W(), "challenger.pt", cmp)
+    assert out["better"] == ["skills/flaw/new"] and out["worse"] == [] and out["unreplicated"] == ["skills/logic-if/form"]
+    ev = [json.loads(l) for l in d.LOG.read_text().splitlines()]
+    assert any(e["event"] == "abilities_unreplicated" for e in ev)
+
+
+def test_without_a_replicate_measurement_nothing_is_dropped(home):
+    st = fresh()
+    cmp = {"better": [], "worse": ["skills/logic-if/form"], "metrics": {}}
+    assert d.replicate(st, FakeWorld(), "x.pt", cmp) == cmp
+
+
+def test_an_attempt_learns_with_the_champion_as_a_memory_anchor_and_every_fourth_is_a_control(home):
+    st, w = fresh(), FakeWorld(verdicts=[False] * 4)
+    recs = [d.attempt(st, w, "gentle") for _ in range(4)]
+    train = [c for c in w.cmds if "evo.engine.long_train" in c]
+    assert [r["memory"] for r in recs] == ["anchor", "anchor", "anchor", "control"]
+    for c in train[:3]:
+        assert "--teacher-keep" in c and c[c.index("--teacher") + 1] == st["champion"]["checkpoint"]
+        assert c[c.index("--teacher-weight") + 1] == str(d.MEMORY_WEIGHT)
+    assert "--teacher" not in train[3]
+    assert d.memory_flags("c.pt", 5, 100, {"flags": {"--teacher": "other.pt"}}) == []
+
+
+class HypothesisWorld(FakeWorld):
+    def __init__(self, answer=None, **kw):
+        super().__init__(**kw)
+        self.answer, self.asked = answer, []
+
+    def teacher_hypothesis(self, context, bases):
+        self.asked.append((context, bases))
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return {"author": "teacher-deepseek", "why": "menej webu, viac kódu", "expect": "text +0,3 %", **self.answer}
+
+
+def _nothing_left(st, monkeypatch):
+    st["rejected_in_a_row"] = d.PLATEAU - 1
+    for name in ("choose", "lesson_recipe", "experience_recipe", "explore_step", "gap_topic", "curriculum_topic"):
+        monkeypatch.setattr(d, name, lambda *a, **k: None)
+
+
+def test_without_a_hypothesis_the_director_asks_the_teacher_and_trains_instead_of_waiting(home, monkeypatch):
+    st = fresh()
+    w = HypothesisWorld({"base": "gentle", "lr": 3e-5, "steps": 5000, "web": 0.9, "code": 0.08}, verdicts=[False])
+    _nothing_left(st, monkeypatch)
+    r = d.cycle(st, w)
+    assert r.startswith("hypothesis:teacher-deepseek:hyp:gentle~") and w.asked and "gentle" in w.asked[0][1]
+    name = r.split(":", 2)[2]
+    assert d.tried_on(st)[name]["outcome"] == "rejected" and st["own_recipes"][name]["author"] == "teacher-deepseek"
+    cmd = [c for c in w.cmds if "evo.engine.long_train" in c][-1]
+    assert cmd[cmd.index("--lr") + 1] == "3.0e-5" and cmd[cmd.index("--steps") + 1] == "5000"
+    ev = [e for e in (json.loads(l) for l in d.LOG.read_text().splitlines()) if e.get("event") == "hypothesis"]
+    assert ev and ev[-1]["why"] == "menej webu, viac kódu"
+
+
+def test_when_the_teacher_fails_the_director_turns_a_knob_itself_and_never_waits(home, monkeypatch):
+    st = fresh()
+    w = HypothesisWorld(RuntimeError("deepseek down"), verdicts=[False] * 3)
+    _nothing_left(st, monkeypatch)
+    seen = []
+    for _ in range(3):
+        st["rejected_in_a_row"] = 0                                    # below the plateau: no new generation is started
+        seen.append(d.cycle(st, w))
+    assert all(r.startswith("hypothesis:director-own:hyp:") for r in seen) and len(set(seen)) == 3
+    assert st["teacher_off_until"] > time.time() and len(w.asked) == 1     # the teacher rests after its failure
+
+
+def test_a_recipe_that_always_cost_abilities_on_this_line_is_retired_for_it(home):
+    st = fresh()
+    line = st["champion"]["name"]
+    for i in range(3):
+        st["history"].append({"recipe": f"continue~x{i}", "champion": line, "verdict": {"accept": False},
+                              "abilities": {"worse": [f"a{j}" for j in range(6)]}})
+    st["history"].append({"recipe": "gentle", "champion": line, "verdict": {"accept": False}, "abilities": {"worse": ["a"] * 6}})
+    assert not d.worth_trying(st, "continue", d.RECIPES["continue"], time.time())
+    assert d.worth_trying(st, "gentle", d.RECIPES["gentle"], time.time())                 # judged once only
+    assert "continue" not in d.hypothesis_bases(st) and "gentle" in d.hypothesis_bases(st)
+    assert st["retired"][d.line_of(line)]["continue"]["runs"] == 3
+    st["history"] = []                                                                     # older than the history window
+    assert not d.worth_trying(st, "continue~code0.25", d.RECIPES["continue"], time.time())  # still retired
+    st["champion"]["name"] = "NOVA-99M-v1"                                                 # a new generation line tries it again
+    assert d.worth_trying(st, "continue", d.RECIPES["continue"], time.time())
+
+
+def test_abilities_never_answered_right_come_first():
+    gaps = [{"metric": "a", "now": 0.4}, {"metric": "b", "now": 0.5, "never_right": ["no"]}, {"metric": "c", "now": 0.3}]
+    assert [g["metric"] for g in d.first_never_right(gaps)] == ["b", "a", "c"]
+
+
+def test_many_forms_of_the_question_never_the_exam_form_and_the_core_practises_alone_once_a_day(tmp_path):
+    import pytest
+    from evo.learning import drive, skills
+
+    assert 1 not in skills.WIDE_FORMS and set(skills.TRAIN_FORMS) < set(skills.WIDE_FORMS)
+    for f in skills.WIDE_FORMS[1:]:
+        for t in skills.FORMS[f]:
+            assert not any(w in t for w in ("Otázka", "Odpoveď", "Question", "Answer"))
+    with pytest.raises(ValueError):
+        drive.build_material(["skills/arith"], "practice", root=tmp_path, forms=(0, 1))
+    out = drive.build_material(["skills/arith"], "practice", root=tmp_path, forms=skills.WIDE_FORMS)
+    assert out.name.endswith("-wide")
+    used = {json.loads(l).get("form") for l in (out / "material.jsonl").read_text().splitlines() if '"skills"' in l}
+    assert 1 not in used and len(used & {5, 6, 7, 8, 9, 10, 11}) >= 5
+    assert drive.recipe(["skills/arith"], "practice", out, wide=True)[0].endswith("~wide")
+    st = fresh()
+    assert d.champion_new_to_self(st)
+    st["self_last"] = time.time()
+    assert not d.champion_new_to_self(st)                       # not again within SELF_GAP_H
+    st["self_last"] -= d.SELF_GAP_H * 3600 + 1
+    assert d.champion_new_to_self(st)
+
+
+def test_intense_practice_uses_only_its_own_material_and_is_blended_back_with_the_champion(tmp_path):
+    import torch
+
+    from evo.learning import drive
+
+    name, rec = drive.recipe(["skills/chain"], "intense", tmp_path)
+    assert name.startswith("drive:intense:") and rec["flags"]["--extra-dirs"] == str(tmp_path)
+    assert rec["flags"]["--focus-frac"] == "0.7" and rec["merge"] == drive.MERGE_ALPHA
+    assert drive.recipe(["skills/chain"], "practice", tmp_path)[1]["merge"] == drive.MERGE_ALPHA       # every way (patch 154)
+    assert "data/teacher_v1" in drive.recipe(["skills/chain"], "practice", tmp_path)[1]["flags"]["--extra-dirs"]
+    a, b = tmp_path / "a.pt", tmp_path / "b.pt"
+    torch.save({"model_state_dict": {"w": torch.zeros(3), "n": torch.tensor(1)}}, a)
+    torch.save({"model_state_dict": {"w": torch.ones(3) * 2, "n": torch.tensor(5)}, "optimizer": {}}, b)
+    d.World(tmp_path).interpolate(str(a), str(b), 0.25, tmp_path / "m.pt")
+    m = torch.load(tmp_path / "m.pt", weights_only=False)
+    assert torch.allclose(m["model_state_dict"]["w"], torch.full((3,), 0.5)) and int(m["model_state_dict"]["n"]) == 5
+    assert "optimizer" not in m
+
+
+def test_drive_ways_that_won_recently_on_this_line_go_first():
+    from evo.learning import drive
+
+    st = {"champion": {"name": "L-v9"}, "drive_wins": {"longer": 15, "gentle": 8},
+          "history": [{"recipe": "drive:longer:a", "released": "L-v5", "champion": "L-v4"},
+                      {"recipe": "drive:intense:a", "released": "L-v8", "champion": "L-v7"},
+                      {"recipe": "drive:intense:b", "released": "L-v9", "champion": "L-v8"},
+                      {"recipe": "drive:gentle:x", "released": "M-v3", "champion": "M-v2"}]}
+    assert drive.order(st)[:2] == ["intense", "longer"]
+    assert drive.order({"drive_wins": {"longer": 15, "gentle": 8}})[:2] == ["longer", "gentle"]
+
+
+def test_a_drive_way_without_wins_on_this_line_rests_but_the_newest_winner_never_does():
+    import time as _t
+
+    from evo.learning import drive
+
+    now = _t.time()
+    d0 = _t.strftime("%Y-%m-%d %H:%M", _t.localtime(now - 3600))
+    hist = [{"recipe": "drive:intense:a", "released": "L-v9", "champion": "L-v8", "date": d0}]
+    hist += [{"recipe": "drive:longer:a", "champion": "L-v9", "date": d0} for _ in range(drive.REST_AFTER)]
+    st = {"champion": {"name": "L-v9"}, "history": hist}
+    assert drive.resting(st, "longer", now) and not drive.resting(st, "intense", now)
+    assert not drive.resting(st, "practice", now)                            # never tried here
+    assert not drive.resting(st, "longer", now + (drive.REST_H + 1) * 3600)  # rested long enough: one more chance
+    st["history"] = hist[:-1]
+    assert not drive.resting(st, "longer", now)
+
+
+def test_a_long_recipe_without_a_win_on_this_line_is_shortened():
+    st = {"champion": {"name": "L-v9"}, "history": []}
+    r = {"soup": 5, "steps": 12000, "flags": {}}
+    c = d.capped_recipe(st, "average-of-5~xp-lr1e-5", r)
+    assert c["steps"] * 5 <= d.MAX_ATTEMPT_STEPS and c["capped_from"] == 12000 and r["steps"] == 12000
+    import time as _t
+
+    st["history"] = [{"recipe": "hyp:average-of-5~x", "released": "L-v3", "champion": "L-v2"}]
+    assert d.capped_recipe(st, "average-of-5~xp-lr1e-5", r)["steps"] == 4800  # an old win (no date) does not count
+    st["history"][0]["date"] = _t.strftime("%Y-%m-%d %H:%M", _t.localtime(_t.time() - 3600))
+    assert d.capped_recipe(st, "average-of-5~xp-lr1e-5", r) is r                # a recent win on this line
+    assert d.capped_recipe(st, "drive:intense:a", {"steps": 30000, "drive": {}, "flags": {}})["steps"] == 30000
+
+
+def test_a_recipe_family_that_failed_twice_in_a_row_rests_and_blends_never_do():
+    import time as _t
+
+    now = _t.time()
+    dt = lambda h: _t.strftime("%Y-%m-%d %H:%M", _t.localtime(now - h * 3600))
+    st = {"champion": {"name": "L-v9"}, "history": [
+        {"recipe": "average-of-5", "champion": "L-v9", "rc": 0, "date": dt(5)},
+        {"recipe": "hyp:average-of-5~lr2e-5", "champion": "L-v9", "rc": 0, "date": dt(1)}]}
+    assert d.family_resting(st, "average-of-5~xp-s12000", now)
+    assert not d.family_resting(st, "average-of-5", now + (d.FAMILY_REST_H + 2) * 3600)
+    assert not d.family_resting(st, "blend:L-v3~0.3", now) and not d.family_resting(st, "drive:intense:a", now)
+    st["history"].insert(1, {"recipe": "average-of-5~x", "champion": "L-v9", "released": "L-v10", "rc": 0, "date": dt(3)})
+    assert not d.family_resting(st, "average-of-5", now)          # only one failure since its last win
+
+
+def test_blend_recipes_name_older_champions_of_the_line_on_disk(home):
+    for r in ("L-v1", "L-v2", "M-v1"):
+        (home / f"evo/releases/{r}").mkdir(parents=True)
+        (home / f"evo/releases/{r}/nova_model_fp32.pt").write_bytes(b"x")
+    st = {"champion": {"name": "L-v3"}, "releases": ["L-v1", "M-v1", "L-v2", "L-v3"], "reverted": ["L-v1"]}
+    assert list(d.blend_recipes(st)) == [f"blend:L-v2~{d.BLEND_SHARE}"]
+
+
+def test_hypotheses_never_build_on_blends_and_mutate_never_turns_a_blend_knob(home):
+    st = d.new_state("c.pt", "L-v4")
+    st["releases"] = ["L-v1", "L-v2", "L-v3", "L-v4"]
+    for r in ("L-v1", "L-v2", "L-v3"):
+        (home / f"evo/releases/{r}").mkdir(parents=True, exist_ok=True)
+        (home / f"evo/releases/{r}/nova_model_fp32.pt").write_bytes(b"x")
+    import random
+    assert d.mutate_recipe("blend:L-v3~0.3", {"blend": {"with": "L-v3", "a": 0.3}, "steps": 0, "flags": {}},
+                           random.Random(1)) is None
+    assert not [b for b in d.hypothesis_bases(st) if b.startswith("blend:")]
+
+
+def test_further_blend_reaches_other_shares_once_the_plain_ones_were_tried(home):
+    st = d.new_state("c.pt", "L-v3")
+    st["releases"] = ["L-v1", "L-v2", "L-v3"]
+    for r in ("L-v1", "L-v2"):
+        (home / f"evo/releases/{r}").mkdir(parents=True, exist_ok=True)
+        (home / f"evo/releases/{r}/nova_model_fp32.pt").write_bytes(b"x")
+    first = d.further_blend(st)[0]
+    assert first == f"blend:L-v2~{d.BLEND_SHARE}"
+    for r in ("L-v1", "L-v2"):
+        d.remember(st, "L-v3", f"blend:{r}~{d.BLEND_SHARE}", "rejected")
+    name, rec = d.further_blend(st)
+    assert name == f"blend:L-v2~{d.BLEND_SHARES_MORE[0]}" and rec["blend"] == {"with": "L-v2", "a": d.BLEND_SHARES_MORE[0]}
+    for a in d.BLEND_SHARES_MORE:
+        for r in ("L-v1", "L-v2"):
+            d.remember(st, "L-v3", f"blend:{r}~{a}", "rejected")
+    assert d.further_blend(st) is None
+
+
+def test_the_lookup_is_trained_further_only_on_a_champion_that_has_it_and_never_grown_twice():
+    import random
+    st = {"champion": {"name": "L-v2", "checkpoint": "x.pt", "lookup": False}, "history": [], "releases": ["L-v2"]}
+    r = d.RECIPES["memory-lookup-forms"]
+    assert not d.worth_trying(st, "memory-lookup-forms", r, 0.0)
+    st["champion"]["lookup"] = True
+    assert d.worth_trying(st, "memory-lookup-forms", r, 0.0)
+    assert d.mutate_recipe("memory-lookup", d.RECIPES["memory-lookup"], random.Random(1)) is None
+    for i in range(20):
+        m = d.mutate_recipe("memory-lookup-forms", r, random.Random(i))
+        assert m is None or set(m[1]["flags"]) == {"--lr"}
+    cmd = d.retrieval_command(r, "c.pt", Path("o.pt"), 7)
+    assert cmd[cmd.index("--forms") + 1] == "wide" and cmd[cmd.index("--steps") + 1] == "2000"
+
+
+def test_experience_never_builds_on_the_lookup_trainer_or_a_blend(monkeypatch):
+    from evo.engine import experience, lessons
+    seen = {}
+    monkeypatch.setattr(lessons, "load_rows", lambda log: [])
+    monkeypatch.setattr(experience, "propose", lambda rows, recipes, *a, **k: seen.update(recipes) or None)
+    st = {"champion": {"name": "L-v2"}, "releases": ["L-v2"], "history": [], "tried": {}}
+    d.experience_recipe(st)
+    assert "gentle" in seen and "memory-lookup-forms" not in seen and "memory-lookup" not in seen
+    assert not [n for n in seen if n.startswith("blend:")]
+
+
+def test_a_blend_with_an_older_champion_without_the_lookup_keeps_the_champions_block(tmp_path):
+    import torch
+    champ = {"config": {"ret_layer": 2}, "model_state_dict": {"w": torch.ones(2), "ret.o.weight": torch.full((2,), 5.0)}}
+    old = {"config": {}, "model_state_dict": {"w": torch.zeros(2)}}
+    torch.save(champ, tmp_path / "c.pt"); torch.save(old, tmp_path / "o.pt")
+    d.World(tmp_path).interpolate(str(tmp_path / "c.pt"), str(tmp_path / "o.pt"), 0.3, tmp_path / "m.pt")
+    m = torch.load(tmp_path / "m.pt", weights_only=False)
+    assert m["config"]["ret_layer"] == 2 and torch.allclose(m["model_state_dict"]["w"], torch.full((2,), 0.7))
+    assert torch.equal(m["model_state_dict"]["ret.o.weight"], torch.full((2,), 5.0))
+
+
+def test_the_query_window_recipe_widens_the_champions_block_and_is_not_varied():
+    import random
+    r = d.RECIPES["memory-lookup-window-keep"]
+    assert r["surgery"]["op"] == "widen_query" and r["needs_lookup"] and r["trainer"] == "retrieval"
+    assert d.mutate_recipe("memory-lookup-window-keep", r, random.Random(2)) is None
+    cmd = d.retrieval_command(r, "c.pt", Path("o.pt"), 7)
+    assert cmd[cmd.index("--keep") + 1] == "1.0" and cmd[cmd.index("--qbias-lr") + 1] == "0.01"
+
+
+def test_a_champion_with_the_lookup_block_is_not_given_a_second_one():
+    st = {"champion": {"name": "L-v2", "checkpoint": "x.pt", "lookup": True}, "history": [], "releases": ["L-v2"]}
+    assert not d.worth_trying(st, "memory-lookup", d.RECIPES["memory-lookup"], 0.0)
+    st["champion"]["lookup"] = False
+    assert d.worth_trying(st, "memory-lookup", d.RECIPES["memory-lookup"], 0.0)
+
+
+def test_the_copy_head_recipe_and_blends_keep_the_champions_new_blocks(tmp_path):
+    import random
+    import torch
+    r = d.RECIPES["copy-head"]
+    assert r["surgery"]["op"] == "add_copy" and r["trainer"] == "copy"
+    assert d.mutate_recipe("copy-head", r, random.Random(3)) is None
+    cmd = d.copy_command(r, "c.pt", Path("o.pt"), 7)
+    assert "evo.learning.copy_train" in cmd and cmd[cmd.index("--steps") + 1] == "3000"
+    st = {"champion": {"name": "L-v2", "checkpoint": "x.pt", "copy": True}, "history": [], "releases": ["L-v2"]}
+    assert not d.worth_trying(st, "copy-head", r, 0.0)
+    champ = {"config": {"copy_dim": 8}, "model_state_dict": {"w": torch.ones(2), "copy.g.bias": torch.full((1,), -6.0)}}
+    old = {"config": {}, "model_state_dict": {"w": torch.zeros(2)}}
+    torch.save(champ, tmp_path / "c.pt"); torch.save(old, tmp_path / "o.pt")
+    d.World(tmp_path).interpolate(str(tmp_path / "c.pt"), str(tmp_path / "o.pt"), 0.3, tmp_path / "m.pt")
+    m = torch.load(tmp_path / "m.pt", weights_only=False)
+    assert m["config"]["copy_dim"] == 8 and "copy.g.bias" in m["model_state_dict"]
+    import pytest
+    with pytest.raises(ValueError):
+        d.World(tmp_path).interpolate(str(tmp_path / "o.pt"), str(tmp_path / "c.pt"), 0.3, tmp_path / "m2.pt")
+
+
+def test_the_package_way_trains_only_packages_on_its_own_material(tmp_path):
+    from evo.learning import drive
+    name, rec = drive.recipe(["skills/conflict", "rulelab"], "package", tmp_path / "m")
+    assert name.startswith("drive:package:") and rec["trainer"] == "package" and "merge" not in rec
+    assert rec["material"] == str(tmp_path / "m")
+    cmd = d.package_command(rec, "c.pt", Path("o.pt"), 7)
+    assert "evo.learning.package_train" in cmd and cmd[cmd.index("--rank") + 1] == "16" and cmd[cmd.index("--steps") + 1] == "3000"
+
+
+def test_the_cores_own_tasks_are_balanced_by_answer():
+    rows = [json.dumps({"topic": "chain", "text": "cannot tell"})] * 10 + [json.dumps({"topic": "chain", "text": "yes"})] * 3 \
+        + [json.dumps({"topic": "chain", "text": "no"})] * 4 + [json.dumps({"topic": "chain-writing", "text": "x"})] * 2
+    out = d.balanced_answers(rows)
+    texts = [json.loads(r)["text"] for r in out]
+    assert texts.count("cannot tell") == texts.count("yes") == texts.count("no") == 3 and texts.count("x") == 2

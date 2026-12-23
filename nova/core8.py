@@ -435,6 +435,107 @@ class WinMixer(nn.Module):
         return self.out(y.transpose(1, 2).reshape(b, t, d)), (k[:, :, start:].detach(), v[:, :, start:].detach())
 
 
+RET_CACHE = 4096     # the lookup block keeps at most this many earlier positions while reading in pieces
+
+
+class Retrieval(nn.Module):
+    """Lookup over the text read so far (4.11, the Creator agreed to put it into the core as an optional block).
+    Probes 3.11 showed the core HAS the facts in its hidden state (a linear probe reads the box number at 0.96) but
+    cannot look them up. A learned query at the reading position compares with learned keys of every earlier
+    position; the value of position t is what FOLLOWS it (mean of the next `wv` states), so the key of a box number
+    carries the thing written right after it. Position t is visible to position p only if t + wv < p (its value is
+    complete). The output projection starts at ZERO: a model with a fresh block computes exactly what it did before.
+    Reading in pieces (eval, one token at a time) carries the normalised states of the earlier positions (at most
+    RET_CACHE) - the same numbers as one pass over the whole text."""
+
+    def __init__(self, d_model: int, dim: int = 256, wv: int = 4, qwin: int = 1) -> None:
+        super().__init__()
+        self.dim, self.wv, self.qwin = dim, wv, max(1, int(qwin))
+        if self.qwin > 1:
+            # 4.11: the query is also read at the qwin-1 positions before (e.g. at the question mark, the same in every
+            # way of asking); qbias[j] weighs position p-j. Added to a working block, qbias[1:] start at -30 (exact)
+            self.qbias = nn.Parameter(torch.tensor([0.0] + [-4.0] * (self.qwin - 1)))
+        self.norm, self.rn = nn.LayerNorm(d_model), nn.LayerNorm(dim)
+        self.q = nn.Linear(d_model, dim, bias=False)
+        self.k = nn.Linear(d_model, dim, bias=False)
+        self.v = nn.Linear(d_model, dim, bias=False)
+        self.o = nn.Linear(dim, d_model, bias=False)
+        nn.init.zeros_(self.o.weight)
+
+    def forward(self, x: torch.Tensor, cache=None):
+        h = self.norm(x.float())
+        B, T, _ = h.shape
+        past = 0 if cache is None else cache.shape[1]
+        full = h if cache is None else torch.cat([cache.to(h.dtype), h], 1)
+        N, W = full.shape[1], self.wv
+        hp = torch.cat([full, full.new_zeros(B, W, full.shape[-1])], 1)
+        after = sum(hp[:, s + 1:s + 1 + N] for s in range(W)) / W          # mean of the next W states
+        k, v = self.k(full), self.v(after)
+        pos_p = torch.arange(past, past + T, device=h.device)
+        pos_t = torch.arange(N, device=h.device)
+        ok = (pos_t[None, :] + W) < pos_p[:, None]
+        if self.qwin == 1:
+            att = self.q(h) @ k.transpose(1, 2) / math.sqrt(self.dim)       # [B, T(p), N(t)]
+        else:
+            qa = self.q(full)                                              # queries of every position read so far
+            att = None
+            for j in range(self.qwin):
+                src = pos_p - j
+                qj = qa[:, src.clamp(min=0)]                               # the query read j positions back
+                sj = qj @ k.transpose(1, 2) / math.sqrt(self.dim) + self.qbias[j]
+                sj = sj.masked_fill((src < 0)[None, :, None], float("-inf"))
+                att = sj if att is None else torch.logaddexp(att, sj)
+        att = att.masked_fill(~ok[None], float("-inf"))
+        w = torch.softmax(att, -1).nan_to_num(0.0)
+        self.last_w = w                                   # for teaching where to look (evo/learning/retrieval_train.py)
+        y = self.o(self.rn(w @ v)).to(x.dtype)
+        return y, full[:, -RET_CACHE:].detach()
+
+
+COPY_CACHE = 4096    # the copy head keeps at most this many earlier positions while reading in pieces
+
+
+class CopyHead(nn.Module):
+    """Copying from the text read so far (5.11; pointer-sentinel mixture, Merity et al. 2016 - the mechanism big
+    models grow as induction heads, Olsson et al. 2022). From the final state a query looks over the earlier positions
+    and gives probability to the token that FOLLOWED the place it looks at; a gate mixes it with the core's own
+    prediction. The model then returns log-probabilities of the mixture (log_softmax of them is themselves, so every
+    loss and every exam reads them as logits). The gate starts nearly shut (bias -6: 0.25 %) so the copy can learn.
+    Experiment 5.11 (v52, the head alone learned on text without being told where to look): text -1.7 % (dataset),
+    no ability changed."""
+
+    def __init__(self, d_model: int, dim: int = 128, start: float = -6.0) -> None:
+        super().__init__()
+        self.dim = dim
+        self.norm = nn.LayerNorm(d_model)
+        self.q = nn.Linear(d_model, dim, bias=False)
+        self.k = nn.Linear(d_model, dim, bias=False)
+        self.g = nn.Linear(d_model, 1)
+        nn.init.zeros_(self.g.weight)
+        nn.init.constant_(self.g.bias, float(start))
+
+    def forward(self, h: torch.Tensor, ids: torch.Tensor, logits: torch.Tensor, cache=None):
+        hn = self.norm(h.float())
+        B, T, _ = hn.shape
+        past = 0 if cache is None else cache[0].shape[1]
+        full_h = hn if cache is None else torch.cat([cache[0].to(hn.dtype), hn], 1)
+        full_ids = ids if cache is None else torch.cat([cache[1].to(ids.device), ids], 1)
+        N = full_h.shape[1]
+        att = self.q(hn) @ self.k(full_h).transpose(1, 2) / math.sqrt(self.dim)          # [B, T(p), N(t)]
+        pos_p = torch.arange(past, past + T, device=hn.device)
+        pos_t = torch.arange(N, device=hn.device)
+        ok = (pos_t[None, :] < pos_p[:, None]) & ((pos_t[None, :] + 1) < N)
+        att = att.masked_fill(~ok[None], float("-inf"))
+        w = torch.softmax(att, -1).nan_to_num(0.0)
+        nxt = torch.cat([full_ids[:, 1:], full_ids[:, :1]], 1)                             # the token after t
+        g = torch.sigmoid(self.g(hn)).clamp(1e-6, 1 - 1e-6)                                # [B, T, 1]
+        g = g * ok.any(-1).to(g.dtype)[None, :, None]       # nothing read yet (the first position): no copy at all
+        mix = torch.softmax(logits.float(), -1) * (1 - g)
+        mix = mix.scatter_add(2, nxt[:, None, :].expand(B, T, N), w * g)
+        out = torch.log(mix.clamp_min(1e-30))
+        return out, (full_h[:, -COPY_CACHE:].detach(), full_ids[:, -COPY_CACHE:].detach())
+
+
 class Block8(nn.Module):
     def __init__(self, d_model: int, kind: str, mlp_hidden: int, heads: int, window: int, lru_expand: float, lru_kernel: int,
                  mem_positions: bool = True, slots: int = 16, hash_slots: int = 128, slot_key: int = 0, slot_sharp: bool = False,
@@ -477,7 +578,9 @@ class Nova8Model(nn.Module):
 
     def __init__(self, vocab_size: int, d_model: int, pattern: str, mlp_hidden: int, heads: int = 8, window: int = 32,
                  lru_expand: float = 1.0, lru_kernel: int = 4, mem_positions: bool = True, slots: int = 16, hash_slots: int = 128, pad_token_id: int = 0,
-                 slot_key: int = 0, slot_sharp: bool = False, q_heads: int = 4, q_dim: int = 256) -> None:
+                 slot_key: int = 0, slot_sharp: bool = False, q_heads: int = 4, q_dim: int = 256,
+                 ret_layer: int = -1, ret_dim: int = 256, ret_wv: int = 4, ret_qwin: int = 1, copy_dim: int = 0,
+                 copy_start: float = -6.0) -> None:
         super().__init__()
         self.pattern = pattern
         self.embedding = nn.Embedding(vocab_size, d_model, padding_idx=pad_token_id)
@@ -498,6 +601,9 @@ class Nova8Model(nn.Module):
             nn.init.normal_(blk.mixer.out.weight, mean=0.0, std=small)
         with torch.no_grad():
             self.embedding.weight[pad_token_id].zero_()
+        self.ret_layer = int(ret_layer) if 0 <= int(ret_layer) < len(pattern) else -1
+        self.ret = Retrieval(d_model, ret_dim, ret_wv, ret_qwin) if self.ret_layer >= 0 else None   # after block ret_layer
+        self.copy = CopyHead(d_model, int(copy_dim), copy_start) if int(copy_dim) > 0 else None   # on the final state
 
     def forward(self, input_ids: torch.Tensor, states: list | None = None):
         if input_ids.ndim != 2:
@@ -514,10 +620,25 @@ class Nova8Model(nn.Module):
     def _read(self, input_ids: torch.Tensor, states: list | None = None):
         x = self.embedding(input_ids)
         new_states = []
+        nb = len(self.blocks)
+        extra = list(states[nb:]) if states is not None else []      # the lookup's and the copy's earlier positions
+        slot = 0
+        cache = None
         for i, blk in enumerate(self.blocks):
             x, st = blk(x, None if states is None else states[i])
             new_states.append(st)
-        return self.lm_head(self.final_norm(x)), new_states
+            if i == self.ret_layer:
+                y, cache = self.ret(x, extra[slot] if slot < len(extra) else None)
+                x = x + y
+        if self.ret is not None:
+            new_states.append(cache)                      # the lookup's earlier positions ride at the end
+            slot += 1
+        h = self.final_norm(x)
+        logits = self.lm_head(h)
+        if self.copy is not None:
+            logits, ccache = self.copy(h, input_ids, logits, extra[slot] if slot < len(extra) else None)
+            new_states.append(ccache)
+        return logits, new_states
 
     def num_parameters(self, trainable_only: bool = True) -> int:
         return sum(p.numel() for p in self.parameters() if p.requires_grad or not trainable_only)
@@ -537,4 +658,7 @@ def build_nova8(config: dict) -> Nova8Model:
                       window=int(config.get("window", 32)), lru_expand=float(config.get("lru_expand", 1.0)),
                       lru_kernel=int(config.get("lru_kernel", 4)), mem_positions=bool(config.get("mem_positions", True)), slots=int(config.get("slots", 16)), hash_slots=int(config.get("hash_slots", 128)),
                       slot_key=int(config.get("slot_key", 0)), slot_sharp=bool(config.get("slot_sharp", False)),
-                      q_heads=int(config.get("q_heads", 4)), q_dim=int(config.get("q_dim", 256)))
+                      q_heads=int(config.get("q_heads", 4)), q_dim=int(config.get("q_dim", 256)),
+                      ret_layer=int(config.get("ret_layer", -1)), ret_dim=int(config.get("ret_dim", 256)),
+                      ret_wv=int(config.get("ret_wv", 4)), ret_qwin=int(config.get("ret_qwin", 1)),
+                      copy_dim=int(config.get("copy_dim", 0)), copy_start=float(config.get("copy_start", -6.0)))

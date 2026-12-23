@@ -78,3 +78,57 @@ def test_gradient_accumulation(tmp_path):
                       progress=tmp_path / "p.jsonl", stop_file=tmp_path / "STOP", log=lambda *_: None)
     assert r["steps_done"] == 6
     assert len(calls) >= 18          # 6 steps x 3 micro-batches (+ evaluation passes)
+
+
+def test_a_resumed_run_reads_new_rows_not_the_first_segment_again(tmp_path, monkeypatch):
+    """17.10: every segment of a generation was seeded the same way and replayed the first segment's rows."""
+    seen = []
+    orig = lt._dataset_rows
+
+    def spy(rng, n_train, n, focus, focus_frac):
+        idx = orig(rng, n_train, n, focus, focus_frac)
+        seen.append(tuple(idx.tolist()))
+        return idx
+    monkeypatch.setattr(lt, "_dataset_rows", spy)
+    data = _data(500)
+    lt.long_train(Tiny(), data, _data(16), steps=5, out_dir=tmp_path, meta={"tag": "r"}, batch_size=4,
+                  eval_every=1000, save_every=1000, progress=tmp_path / "p.jsonl", stop_file=tmp_path / "S", log=lambda *_: None)
+    first = list(seen)
+    ck = torch.load(tmp_path / "r-last.pt", weights_only=False)
+    seen.clear()
+    lt.long_train(Tiny(), data, _data(16), steps=10, out_dir=tmp_path, meta={"tag": "r"}, batch_size=4, resume=ck,
+                  eval_every=1000, save_every=1000, progress=tmp_path / "p.jsonl", stop_file=tmp_path / "S", log=lambda *_: None)
+    assert seen[:5] != first
+
+
+def test_the_teacher_loss_is_the_cross_entropy_against_the_teachers_top_tokens():
+    torch.manual_seed(0)
+    teacher = Tiny().eval()
+    x = torch.from_numpy(_data(4)[:, :-1]).long()
+    s = torch.randn(4, x.size(1), 50)
+    with torch.no_grad():
+        t = teacher(x)[0]
+    top, idx = t.topk(8, dim=-1)
+    p = torch.softmax(top, -1)
+    ref = -(p * torch.log_softmax(s, -1).gather(-1, idx)).sum(-1).mean()
+    assert torch.allclose(lt.teacher_loss(teacher, x, s, topk=8), ref, atol=1e-5)
+
+
+def test_a_kept_teacher_stays_to_the_end_as_a_memory_anchor(tmp_path):
+    calls = []
+
+    class Spy(Tiny):
+        def forward(self, x, states=None):
+            calls.append(1)
+            return super().forward(x, states)
+
+    torch.manual_seed(0)
+    lt.long_train(Tiny(), _data(), _data(16), steps=20, out_dir=tmp_path, meta={"tag": "t"}, batch_size=8, lr=3e-3,
+                  warmup=2, eval_every=20, save_every=20, teacher=Spy(), teacher_weight=0.4, teacher_until=0, teacher_keep=True,
+                  progress=tmp_path / "p.jsonl", stop_file=tmp_path / "STOP", log=lambda *_: None)
+    assert len(calls) == 20                     # the teacher read every step although teacher_until was 0
+    calls.clear()
+    lt.long_train(Tiny(), _data(), _data(16), steps=20, out_dir=tmp_path / "b", meta={"tag": "t"}, batch_size=8, lr=3e-3,
+                  warmup=2, eval_every=20, save_every=20, teacher=Spy(), teacher_weight=0.4, teacher_until=0,
+                  progress=tmp_path / "q.jsonl", stop_file=tmp_path / "STOP", log=lambda *_: None)
+    assert not calls                            # without keep and without teacher_until there is no teacher

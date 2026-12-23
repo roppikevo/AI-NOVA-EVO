@@ -130,7 +130,7 @@ def _own_token(model, rows, carried):
     for k in range(len(rows)):
         if k % 4 == 0:
             states = None                                  # a new text
-        b = torch.from_numpy(rows[k][None]).long()
+        b = torch.from_numpy(rows[k][None]).long().to(next(model.parameters()).device)
         logits, new = model(b, states if carried else None)
         if k % 4:
             total += float(torch.nn.functional.cross_entropy(logits[0, 2:3], b[0, 3:4], reduction="sum"))

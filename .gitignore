@@ -65,3 +65,5 @@ evo/learning/code_school_state.json
 # bulk web corpus (evo.corpus.bulk_web): only the manifest goes to git
 data/bulk_v*/*
 !data/bulk_v*/manifest.json
+data/teacher_deepseek/
+*.pyc

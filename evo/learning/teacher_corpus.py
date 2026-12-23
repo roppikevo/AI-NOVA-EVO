@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import dataclasses
 import hashlib
 import json
 import random
@@ -42,7 +43,11 @@ OUT_DIR = Path("data/teacher_v1")
 # Hardware-light defaults: small teachers only, time box, capped reasoning.
 LIGHT_TEACHERS = ("Qwen3.5-9B", "Qwen3-14B")
 MAX_REASONING_CHARS = 4000
-BRIEF_THINKING = " Think briefly before answering (at most a few sentences of reasoning)."
+BRIEF_THINKING = (" Think briefly before answering (at most a few sentences of reasoning)."
+                  " Never use Chinese characters.")
+# 11.11 (the Creator): 47 of Qwen3-14B's 151 accepted texts had Chinese in them (mostly the Polish, Czech and code
+# ones) and went into the training material - a text with any CJK character is refused
+CJK = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]")
 
 LANG_NAMES = {"sk": "slovenčine", "cs": "češtině", "pl": "po polsku", "en": "English"}
 
@@ -230,6 +235,8 @@ def quality_check(task: Task, answer: str) -> tuple[bool, str]:
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()
     if len(text) < 200:
         return False, "too_short"
+    if CJK.search(text):
+        return False, "chinese_characters"
     if REFUSAL.search(text[:300]):
         return False, "refusal_or_meta"
     if _repetitive(text):
@@ -259,6 +266,10 @@ def strip_think(answer: str) -> str:
 
 # ----------------------------------------------------------------- generation
 
+# a remote teacher and the local one that takes over its tasks when it does not answer (8.11)
+FALLBACK = {"Itera-Qwen3.8-27B": "Qwen3.6-35B-A3B"}
+
+
 def generate(
     tasks: list[Task],
     registry: TeacherRegistry,
@@ -274,10 +285,16 @@ def generate(
     deadline = time.time() + max_minutes * 60 if max_minutes else None
     done = _done_keys(out_dir)
 
+    failing: Counter = Counter()
     for task in tasks:
         if deadline and time.time() > deadline:
             log("time box reached - stopping")
             break
+        # 8.11 (the Creator: "keď neodpovie vzdialený učiteľ, skús lokálneho, nech sa nezastavuje"): after two
+        # failures in a row the remote teacher's remaining tasks go to its local fallback for this run
+        fb = FALLBACK.get(task.teacher)
+        if failing[task.teacher] >= 2 and fb and fb in registry.teachers and registry.teachers[fb].enabled:
+            task = dataclasses.replace(task, teacher=fb)
         key = _task_key(task)
         if key in done:
             stats[task.teacher]["cached"] += 1
@@ -293,8 +310,10 @@ def generate(
                 answer, reasoning = client.chat(msgs), ""
         except Exception as exc:
             stats[task.teacher]["error"] += 1
+            failing[task.teacher] += 1
             log(f"[{task.teacher}] {task.lang} ERROR {type(exc).__name__}: {exc}")
             continue
+        failing[task.teacher] = 0
         ok, reason = quality_check(task, answer)
         if not ok and reason == "too_short" and reasoning:
             reason = "reasoning_used_all_tokens"
@@ -306,7 +325,7 @@ def generate(
         if not reasoning:
             m = re.search(r"<think>(.*?)</think>", answer or "", re.S)
             reasoning = m.group(1).strip() if m else ""
-        if len(reasoning) > MAX_REASONING_CHARS or REFUSAL.search(reasoning[:300]):
+        if len(reasoning) > MAX_REASONING_CHARS or REFUSAL.search(reasoning[:300]) or CJK.search(reasoning):
             reasoning = ""  # keep only short, clean reasoning
         record = {
             "key": key,

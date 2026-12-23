@@ -13,6 +13,7 @@ router when TeacherClient.chat() is actually called.
 from __future__ import annotations
 
 import json
+import os
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -41,7 +42,17 @@ class TeacherRegistry:
     def load(cls, path: str | Path = REGISTRY_FILE) -> "TeacherRegistry":
         data = json.loads(Path(path).read_text(encoding="utf-8"))
         teachers = {}
+        import time as _time
+
+        today = _time.strftime("%Y-%m-%d")
         for name, t in data["teachers"].items():
+            if t.get("base_url") and Path(path) == REGISTRY_FILE and os.environ.get("PYTEST_CURRENT_TEST"):
+                t = {**t, "enabled": False}          # tests never reach a remote service (the server holds its key)
+            if t.get("until") and today > str(t["until"]):
+                t = {**t, "enabled": False}          # 8.11: a free promotion ends - the teacher goes off by itself
+            if t.get("key_file") and (not Path(str(t["key_file"])).expanduser().exists()
+                                      or Path(str(t["key_file"]) + ".stop").expanduser().exists()):
+                t = {**t, "enabled": False}          # no key, or it once charged for a reply: never asked again
             known = {"enabled", "role", "domains", "languages", "priority"}
             teachers[name] = Teacher(
                 name=name,
@@ -93,13 +104,31 @@ class TeacherRegistry:
         return {name: served.get(name, "MISSING") for name in self.teachers}
 
 
+class PaidTeacherError(RuntimeError):
+    """A teacher meant to be free charged for a reply (8.11: free resources only)."""
+
+
 class TeacherClient:
     """Chat with a registered teacher. Calling chat() makes the router load it."""
 
     def __init__(self, registry: TeacherRegistry, name: str, timeout: float = 600.0):
         if name not in registry.teachers or not registry.teachers[name].enabled:
             raise ValueError(f"Teacher {name} is not registered/enabled")
+        t = registry.teachers[name]
         self.url = f"{registry.router}/v1/chat/completions"
+        self.model = name
+        self.headers = {"Content-Type": "application/json"}
+        self.free_only = bool(t.extra.get("free_only"))
+        if t.extra.get("base_url"):                  # 8.11: a remote OpenAI-compatible teacher (IteraCompute)
+            self.url = str(t.extra["base_url"]).rstrip("/") + "/chat/completions"
+            self.model = str(t.extra.get("model_id") or name)
+            key = Path(str(t.extra["key_file"])).expanduser().read_text(encoding="utf-8").strip()
+            self.headers["Authorization"] = f"Bearer {key}"
+            # 11.11: Groq refuses the default "Python-urllib" client name (HTTP 403; with curl 200)
+            self.headers["User-Agent"] = "nova-evo/1.0"
+            self.stop_file = Path(str(t.extra["key_file"]) + ".stop").expanduser()
+            # 8.11: a remote service under load may queue for minutes - waiting is not learning; the caller moves on
+            timeout = min(timeout, float(t.extra.get("timeout", 120)))
         self.name = name
         self.timeout = timeout
 
@@ -114,19 +143,23 @@ class TeacherClient:
     ) -> tuple[str, str]:
         """Returns (answer, reasoning). Reasoning is '' if the model gave none."""
         body = json.dumps({
-            "model": self.name,
+            "model": self.model,
             "messages": messages,
             "temperature": temperature,
             "max_tokens": max_tokens,
         }).encode("utf-8")
-        req = urllib.request.Request(
-            self.url, data=body, headers={"Content-Type": "application/json"}
-        )
+        req = urllib.request.Request(self.url, data=body, headers=self.headers)
         with urllib.request.urlopen(req, timeout=self.timeout) as r:
             data = json.load(r)
+        cost = float(((data.get("usage") or {}).get("cost")) or 0.0)
+        if self.free_only and cost > 0:
+            stop = getattr(self, "stop_file", None)
+            if stop is not None:
+                stop.write_text(f"cost {cost}\n", encoding="utf-8")
+            raise PaidTeacherError(f"{self.name}: the reply cost {cost} - only free use is allowed")
         msg = data["choices"][0]["message"]
         content = msg.get("content") or ""
-        reasoning = msg.get("reasoning_content") or ""
+        reasoning = msg.get("reasoning_content") or msg.get("reasoning") or ""      # Groq: "reasoning"
         if not reasoning and "<think>" in content:
             import re
             m = re.search(r"<think>(.*?)</think>", content, re.S)

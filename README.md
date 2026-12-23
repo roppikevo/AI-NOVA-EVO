@@ -2,11 +2,15 @@
 
 > **Project closed (23 December 2026).** The final report – a 170 M core trained from zero, a self-improvement cycle that ran on its own for eleven days and took one reasoning skill from below half to almost nine in ten, and why the core itself is not usable – is in **[FINAL_REPORT.md](FINAL_REPORT.md)**.
 
+> **To continue the work:** everything needed – the full code of the self-improvement cycle, its complete history, the last accepted 170 M core and the working notes – is in this repository; start with **[CONTINUE.md](CONTINUE.md)**.
+
 **A small recurrent language-model core that writes at constant speed and constant memory on a CPU, trained from scratch on one consumer GPU — inside a system built to improve the core by itself, under rules it cannot change.**
 
 NOVA-EVO is an independent research project by **roppik**. It is not another fine-tune of a large model. The core, the tokenizer, the training pipeline, the evaluation and the self-improvement loop are built from zero and every claim below comes with the number, the conditions and the file it was measured in. Results that went against us are listed too – the most important one: our generation-7 core lost clearly to a transformer of the same size. The generation-8 core that came out of a tournament of candidates has closed most of that gap – level on web text, 2 % behind on the dataset – but it is not ahead (point 5). Trained in full, it replaced generation 7 as the champion: the judge accepted it with +6.1 % on held-out text at half the state. The self-improvement loop then released one improvement on its own and wasted the following 34 hours repeating itself. After a fix it measured its own noise, turned down four of our ideas for the core, released a second improvement, then trained a 53 M core of the same build that the judge accepted (+2.1 %) and improved once more on its own (+1.85 %); what went wrong and what was changed is under "The self-improvement loop".
 
 > **Who this is for:** people who work on small, efficient, non-transformer sequence cores; on-device and CPU inference; architecture search; self-improving training loops; federated or collective training of small models.
+
+> **Latest (November 2026):** what changed, what ran and what failed is in [CHANGELOG.md](CHANGELOG.md).
 
 ---
 

@@ -149,10 +149,12 @@ def teacher_loss(teacher: torch.nn.Module, inputs: torch.Tensor, student_logits:
     """Cross-entropy of the student against the teacher's distribution over the teacher's `topk` likeliest next
     tokens (renormalised), mean over positions. The teacher reads the same rows with a fresh state, without gradient."""
     with torch.no_grad():
-        t = _logits(teacher(inputs)).float()
+        t = _logits(teacher(inputs))
         top, idx = t.topk(min(topk, t.size(-1)), dim=-1)
-        p = F.softmax(top, dim=-1)
-    logp = F.log_softmax(student_logits.float(), dim=-1).gather(-1, idx)
+        del t                                          # the full teacher logits are not kept (22.10: the card is small)
+        p = F.softmax(top.float(), dim=-1)
+    # log-softmax only where the teacher looks: gathered logits minus the log-normaliser, no full float copy kept
+    logp = student_logits.gather(-1, idx).float() - torch.logsumexp(student_logits.float(), dim=-1, keepdim=True)
     return -(p * logp).sum(-1).mean()
 
 
@@ -249,19 +251,28 @@ def long_train(
     teacher_weight: float = 0.5,
     teacher_until: int = 0,
     teacher_topk: int = 64,
+    teacher_keep: bool = False,
     progress: Path = PROGRESS,
     stop_file: Path = STOP_FILE,
     log: Callable[[str], None] = print,
 ) -> dict:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
-    torch.manual_seed(seed)
-    rng = np.random.default_rng(seed)
+    # the draw of rows must go on where the run left off: a resumed segment seeded the same way as the first one reads
+    # the very same rows again (17.10: every 3 h segment of a generation replayed the first segment's data)
+    resume_step = int(resume["step"]) if resume else 0
+    torch.manual_seed(seed + 7919 * resume_step)
+    rng = np.random.default_rng([seed, resume_step])
     model.to(device).train()
     opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=lr, weight_decay=weight_decay)
     # a teacher: an earlier, smaller core whose knowledge the new one starts from. On rows read with a fresh state
     # the student also learns the teacher's next-token distribution (its `teacher_topk` likeliest tokens); the
-    # weight falls linearly to zero at step `teacher_until`, so the student is free to pass its teacher afterwards
+    # weight falls linearly to zero at step `teacher_until`, so the student is free to pass its teacher afterwards.
+    # teacher_keep: the weight stays the same to the end - a memory anchor: the teacher is the champion the run started
+    # from, and the student may learn new things only as far as it does not forget what the champion could do
+    # (22.10: v4's logic-if/form, confirmed on two independent samples, was lost by almost every later training)
+    if teacher_keep:
+        teacher_until = max(int(teacher_until), int(steps) + 1)
     if teacher is not None and teacher_until > 0 and teacher_weight > 0:
         teacher.to(device).eval()
         for prm in teacher.parameters():
@@ -421,7 +432,8 @@ def long_train(
                         if stream["k"] >= carry:
                             stream = None
                     loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)).float(), b[:, 1:].reshape(-1))
-                t_weight = teacher_weight * (1.0 - step / teacher_until) if teacher is not None and step < teacher_until else 0.0
+                t_weight = (0.0 if teacher is None or step >= teacher_until
+                            else teacher_weight if teacher_keep else teacher_weight * (1.0 - step / teacher_until))
                 plain = float(loss.detach())                         # the loss on the text alone is what the log shows
                 if t_weight > 0 and (sb is not None or fresh):
                     loss = loss + t_weight * teacher_loss(teacher, b[:, :-1], logits, teacher_topk)
@@ -522,6 +534,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--teacher", default="", help="checkpoint of an earlier core to learn from as well (see teacher_loss)")
     ap.add_argument("--teacher-weight", type=float, default=0.5)
     ap.add_argument("--teacher-until", type=int, default=0, help="the teacher's weight falls to zero at this step (0 = no teacher)")
+    ap.add_argument("--teacher-keep", action="store_true",
+                    help="the teacher's weight stays constant to the end (a memory anchor to the starting champion)")
     ap.add_argument("--config-override", default="",
                     help='experiment: JSON merged into the core config, e.g. {"d_embed": 128, "num_layers": 12}')
     ap.add_argument("--no-activate", action="store_true",
@@ -536,6 +550,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--code-frac", type=float, default=0.0,
                     help="share of each batch from code-school PRACTICE tasks (exam tasks stay unseen)")
     args = ap.parse_args(argv)
+    from evo.engine import brana_170m; brana_170m.guard(getattr(args, 'init', ''))   # patch 251
 
     from evo.engine.architecture_factory import build_model
 
@@ -672,7 +687,8 @@ def main(argv: list[str] | None = None) -> int:
                         warm_optimizer=warm_opt, boost=boost, boost_frac=args.boost_frac, seed=args.seed,
                         focus=focus, focus_frac=args.focus_frac if focus is not None else 0.0,
                         compile_model=args.compile, carry=args.carry, carry_share=args.carry_share,
-                        teacher=load_teacher(args.teacher), teacher_weight=args.teacher_weight, teacher_until=args.teacher_until)
+                        teacher=load_teacher(args.teacher), teacher_weight=args.teacher_weight, teacher_until=args.teacher_until,
+                        teacher_keep=args.teacher_keep)
     report["bulk_sequences"] = 0 if bulk is None else int(len(bulk))
     report["params"] = int(sum(p.numel() for p in model.parameters()))
     report["config"] = config

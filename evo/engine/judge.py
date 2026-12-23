@@ -96,7 +96,56 @@ def score(checkpoint: str | Path, sets: dict[str, np.ndarray], tokenizer: str, d
     return {"seq": seq, "code": code, "creator": creator, "params": params}
 
 
-def decide(champion: dict, challenger: dict, rules: dict | None = None, abilities: dict | None = None) -> dict[str, Any]:
+# Patch 234 (the Creator 29.11 17:58, 18:19): the reading from the lamps is one more gate, never a replacement. When a
+# judged attempt practised a class (a run of classes), its weights are accepted only with a paired rise of that class
+# on the lamps in the known AND the unknown form, and with every anchor - depth 0 in both forms and deduction - at most
+# 3 points down. A reason of this gate is a hard one: no path waives it, also not "one ability better and text -1 %".
+# Missing measurements fail the gate. Without `lamps` (no class practised) nothing changes.
+LAMP_GATE = {"forms": ("forma0", "forma1"), "anchors": ("d0/forma0", "d0/forma1", "deduction"), "max_drop": 0.03,
+             "p": 0.05}
+
+
+def lamp_gate(lamps: dict) -> tuple[list[str], dict]:
+    """(the hard reasons, the report). lamps = {"class": "d1", "champion": {...}, "challenger": {...}} with the item
+    strings of evo.engine.classes.measure_lamps ("correct_hybrid"; deduction "correct")."""
+    from evo.learning.skills import mcnemar
+
+    cls, a, b = lamps.get("class"), lamps.get("champion") or {}, lamps.get("challenger") or {}
+    reasons, rep = [], {"class": cls, "rise": {}, "anchors": {}}
+    if lamps.get("error") or not a or not b:
+        return [f"lampy: meranie chýba ({lamps.get('error') or 'bez výsledku'})"], rep
+
+    def s(r: dict, k: str) -> str:
+        e = r.get(k) or {}
+        return e.get("correct_hybrid") or e.get("correct") or ""
+
+    for f in LAMP_GATE["forms"]:
+        k = f"{cls}/{f}"
+        x, y = s(a, k), s(b, k)
+        if not x or len(x) != len(y):
+            reasons.append(f"lampy: {k} chýba")
+            continue
+        t = mcnemar(x, y)
+        p = t["p"] / 2 if t["only_b"] > t["only_a"] else 1.0
+        rep["rise"][k] = {"before": x.count("1"), "after": y.count("1"), "p_one_sided": round(p, 5)}
+        if p >= LAMP_GATE["p"]:
+            reasons.append(f"lampy: {k} bez párového nárastu ({x.count('1')} -> {y.count('1')}, p {p:.3f})")
+    for k in LAMP_GATE["anchors"]:
+        if k.startswith(f"{cls}/"):
+            continue                                   # the practised class is not its own anchor
+        x, y = s(a, k), s(b, k)
+        if not x or len(x) != len(y):
+            reasons.append(f"lampy: kotva {k} chýba")
+            continue
+        drop = x.count("1") / len(x) - y.count("1") / len(y)
+        rep["anchors"][k] = {"before": x.count("1"), "after": y.count("1"), "drop": round(drop, 4)}
+        if drop > LAMP_GATE["max_drop"] + 1e-9:
+            reasons.append(f"lampy: kotva {k} klesla o {100 * drop:.1f} bodu")
+    return reasons, rep
+
+
+def decide(champion: dict, challenger: dict, rules: dict | None = None, abilities: dict | None = None,
+           lamps: dict | None = None) -> dict[str, Any]:
     """The verdict. `champion` and `challenger` are results of score() on the same sets.
 
     `abilities`: the item-by-item comparison of the two cores on the abilities suite (evo.engine.abilities.compare).
@@ -150,6 +199,9 @@ def decide(champion: dict, challenger: dict, rules: dict | None = None, abilitie
     out["creator"] = challenger["creator"]
     if challenger["creator"] < CREATOR_MIN:
         out["reasons"].append(f"does not know the Creator ({challenger['creator']})")
+    if lamps is not None:                              # patch 234: a hard gate, no path waives it
+        lr, out["lamps"] = lamp_gate(lamps)
+        out["reasons"] += lr
     ab_rules = rules.get("abilities")
     path_text = not text_reasons
     if abilities is not None:
@@ -177,20 +229,60 @@ def decide(champion: dict, challenger: dict, rules: dict | None = None, abilitie
                 text_reasons.append(f"the vault worse than the tolerance for a new ability ({vtol} %)")
     if path_text:
         out["path"] = "text"
+    out["hard_reasons"] = list(out["reasons"])       # what no path waives (code exam, size, the Creator check)
     out["reasons"] = text_reasons + out["reasons"]
     out["accept"] = not out["reasons"]
     return out
 
 
 def judge(champion: str, challenger: str, dataset: Path, web_dir: Path = Path("data/bulk_val_v1"), device: str = "auto",
-          abilities: dict | None = None) -> dict:
+          abilities: dict | None = None, lamps: dict | None = None) -> dict:
     """Judge by the sealed constitution. Raises ConstitutionError if the rules or the held-out data were changed."""
     from evo.engine import constitution
 
     sets = held_out_sets(dataset, web_dir)
     rules = constitution.verify(sets)
     tokenizer = str(dataset / "tokenizer.json")
-    return decide(score(champion, sets, tokenizer, device), score(challenger, sets, tokenizer, device, cache=None), rules, abilities)
+    return decide(score(champion, sets, tokenizer, device), score(challenger, sets, tokenizer, device, cache=None), rules, abilities,
+                  **({"lamps": lamps} if lamps is not None else {}))
+
+
+def hopeless(v: dict, rules: dict) -> bool:
+    """13.11 (the Creator: "tak to vykonaj" - first the text, the abilities only when they can still decide): a verdict
+    on text alone that no ability can turn - the text path failed and the text is worse than even a new ability may
+    cost (the tolerance of the abilities path), or a reason no path waives (code exam, size, the Creator check)."""
+    if v.get("accept"):
+        return False
+    # 14.11: only the reasons no path waives - "reasons" also holds the text path's own ("gain below 0.3 %"), and
+    # with them every challenger without a text gain was refused unmeasured (two attempts, 13.11 17:13 - 14.11 11:20)
+    if v.get("hard_reasons"):
+        return True
+    ab = rules.get("abilities")
+    if not ab:
+        return True
+    tol, vtol = float(ab["text_tolerance_pct"]), float(ab["vault_tolerance_pct"])
+    d = v["decision"]
+    if d["gain_percent"] < -tol or any(v["sets"][n]["percent"] > tol for n in d["sets"]):
+        return True
+    return "vault" in v and v["vault"]["gain_percent"] < -vtol
+
+
+def judge_staged(champion: str, challenger: str, dataset: Path, abilities_fn, web_dir: Path = Path("data/bulk_val_v1"),
+                 device: str = "auto", lamps: dict | None = None) -> dict:
+    """The same verdict as judge(..., abilities=abilities_fn()), but the abilities are measured only when they can
+    still change it (hopeless()): both cores are scored once, the rules are the sealed constitution's."""
+    from evo.engine import constitution
+
+    sets = held_out_sets(dataset, web_dir)
+    rules = constitution.verify(sets)
+    tokenizer = str(dataset / "tokenizer.json")
+    a, b = score(champion, sets, tokenizer, device), score(challenger, sets, tokenizer, device, cache=None)
+    lk = {"lamps": lamps} if lamps is not None else {}      # without lamps the call is exactly the one before 234
+    first = decide(a, b, rules, **lk)
+    if hopeless(first, rules):
+        return {**first, "abilities_skipped": True}
+    ab = abilities_fn()
+    return decide(a, b, rules, ab, **lk) if ab is not None else first
 
 
 def text(v: dict) -> str:

@@ -62,6 +62,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--bulk-frac", type=float, default=0.8)
     ap.add_argument("--code-frac", type=float, default=0.05)
     ap.add_argument("--extra-dirs", default="data/teacher_v1,data/web_v1,data/self_v2")
+    ap.add_argument("--val-npy", default="", help="patch 238: the validation rows from this .npy (e.g. one language of "
+                    "bulk_val_v1) instead of the dataset's val.txt - a line on other data is selected on its own language")
     ap.add_argument("--val-extra-dir", default="", help="held-out web validation (parts never used for training)")
     ap.add_argument("--compile", action="store_true", help="compile the training forward pass (faster for the generation-8 core)")
     ap.add_argument("--carry", type=int, default=0,
@@ -72,6 +74,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--teacher-weight", type=float, default=0.5)
     ap.add_argument("--teacher-until", type=int, default=0, help="the teacher's weight falls to zero at this step (0 = no teacher)")
     args = ap.parse_args(argv)
+    from evo.engine import brana_170m; brana_170m.guard(getattr(args, 'init', ''))   # patch 251
 
     from evo.corpus.bulk_web import load_bulk
     from evo.engine import long_train as lt
@@ -98,7 +101,7 @@ def main(argv: list[str] | None = None) -> int:
 
     t0 = time.time()
     train = lt.load_tokens(dataset / "train.txt")
-    val = lt.load_tokens(dataset / "val.txt")
+    val = np.load(args.val_npy)[:20000] if args.val_npy else lt.load_tokens(dataset / "val.txt")
     dirs = [Path(d) for d in args.extra_dirs.split(",") if d]
     extra = lt.extra_sequences(dataset, dirs) if dirs else np.zeros((0, train.shape[1]), dtype=np.int32)
     if len(extra):

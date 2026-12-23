@@ -178,9 +178,14 @@ KINDS: dict[str, Callable[[random.Random, str], dict]] = {
     "arith": arith, "compare": compare, "sequence": sequence, "deduction": deduction, "logic-if": logic_if,
     "ordering": ordering, "recall": recall, "code": code,
 }
+# logic families 2 and 3 of the rotation (evo.learning.logic2): chains of rules, faulty conclusions, contradictions -
+# answered by an independent solver, not by the generator
+from evo.learning import logic2 as _logic2  # noqa: E402
+
+KINDS.update(_logic2.KINDS)
 NAMES_SK = {"arith": "počítanie", "compare": "porovnávanie čísel", "sequence": "postupnosti", "deduction": "logické vyvodzovanie",
             "logic-if": "ak–potom (príčina a následok)", "ordering": "poradie a vzťahy", "recall": "vybavenie z kontextu",
-            "code": "čítanie kódu"}
+            "code": "čítanie kódu", "chain": "reťaze pravidiel", "flaw": "chybný záver", "conflict": "protirečenie"}
 
 
 # Forms of the question. 0: the question, the answer on the next line (the first material). 1: "Otázka: ... Odpoveď:"
@@ -191,8 +196,18 @@ FORMS = {
     2: ("Úloha: {p}\nRiešenie:", "Task: {p}\nSolution:"),
     3: ("Na otázku „{p}“ je správna odpoveď", "The correct answer to “{p}” is"),
     4: ("Zadanie – {p} | výsledok:", "Problem – {p} | result:"),
+    # 5-11 (the Creator 28.10: practise many ways of asking, so the task is learned and not its wording); none of them
+    # uses the words of the exam's form 1 ("Otázka", "Odpoveď", "Question", "Answer")
+    5: ("{p}\nVýsledok:", "{p}\nResult:"),
+    6: ("Vyrieš: {p} →", "Solve: {p} →"),
+    7: ("{p} Správne je:", "{p} The right reply is:"),
+    8: ("Zisti to. {p} Záver:", "Work it out. {p} Conclusion:"),
+    9: ("Zamysli sa: {p}\nRiešenie znie:", "Think it over: {p}\nThe solution is:"),
+    10: ("[{p}] =>", "[{p}] =>"),
+    11: ("Úloha č. 1: {p} Výsledok:", "Exercise 1: {p} Outcome:"),
 }
 TRAIN_FORMS = (0, 2, 3, 4)
+WIDE_FORMS = (0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)    # never 1: the exam's unknown form stays unknown
 
 
 def item(kind: str, seed: int, fmt: int = 0) -> dict:
@@ -275,7 +290,17 @@ def _option_logprobs(model, tok, contexts: list[tuple[str, str]], options: list[
     seqs, owner = [], []
     for n, ((text, lang), opts) in enumerate(zip(contexts, options)):
         p = [tok.lang_id(lang)] + tok.encode(text)
+        bare = [tok.lang_id(lang)] + tok.encode(text[:-1]) if text.endswith(" ") else None
         for j, o in enumerate(opts):
+            if bare is not None:
+                # 5.11: the space before the answer belongs to the answer's first piece, as in every text and every
+                # training row (' l','op','ta'); read apart (' ' + 'lo','pt','a') the core is asked something it
+                # never sees - form 1 of arith scored 0.375 that way, 0.925 read as in the text
+                full = [tok.lang_id(lang)] + tok.encode(text + o)
+                if full[:len(bare)] == bare and len(full) > len(bare):
+                    seqs.append((full, len(bare), len(full) - len(bare)))
+                    owner.append((n, j))
+                    continue
             c = tok.encode(o)
             seqs.append((p + c, len(p), len(c)))
             owner.append((n, j))

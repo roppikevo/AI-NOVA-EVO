@@ -39,12 +39,14 @@ def test_open_try_park_reopen_and_solve_only_with_confirmation():
     notes = P.sync(reg, "v1", board, None, gaps, S)
     assert notes[0].startswith("opened skills/ordering/new")
     assert "skills/compare/new" not in reg["problems"]
-    for s in S:                                                          # every way fails
+    U = [s for s in S if P.usable(s, "skills/ordering/new")]            # "think" has no way-writer for orders
+    assert "think" not in U and len(U) == len(S) - 1
+    for s in U:                                                          # every usable way fails
         assert P.choose(reg, gaps, S, S) == ("skills/ordering/new", s)
         P.record(reg, "skills/ordering/new", {"strategy": s, "before": 0.30, "after": 0.31, "steps": 6000, "hours": 0.4,
                                               "hypothesis": {"cause": "x"}}, S, "v1")
     p = reg["problems"]["skills/ordering/new"]
-    assert p["status"] == "parked" and len(p["failed_hypotheses"]) == len(S) and P.choose(reg, gaps, S, S) is None
+    assert p["status"] == "parked" and len(p["failed_hypotheses"]) == len(U) and P.choose(reg, gaps, S, S) is None
     P.sync(reg, "v1", board, None, gaps, S)                               # same core, nothing new: stays parked
     assert p["status"] == "parked"
     P.sync(reg, "v2", board, None, gaps, S)                               # the core changed: it comes back, all ways again
@@ -84,7 +86,7 @@ def test_the_confirmation_sample_is_reserved_and_never_the_selection_sample():
     sel = {it["prompt"] for it in skills.exam_items("ordering", 200)}
     conf = {it["prompt"] for it in skills.exam_items("ordering", 200, start=200)}
     assert len(sel & conf) < 10                                           # different items (a few equal by chance)
-    assert A.SAMPLES == {"select": 0, "confirm": 200}
+    assert A.SAMPLES == {"select": 0, "confirm": 200, "replicate": 1000}     # replicate: patch 143 (22.10)
 
 
 def test_only_a_masterable_skill_is_ever_solved_an_edge_stays_open():

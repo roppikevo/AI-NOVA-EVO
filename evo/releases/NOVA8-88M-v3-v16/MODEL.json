@@ -1,0 +1,66 @@
+{
+  "name": "NOVA8-88M-v3-v16",
+  "frozen": "2026-10-25 20:55:36",
+  "source_checkpoint": "evo/director/challengers/attempt-340.pt",
+  "config": {
+    "vocab_size": 16384,
+    "d_model": 832,
+    "d_state": 384,
+    "num_layers": 6,
+    "conv_kernel": 5,
+    "forget_bias": 1.125,
+    "learnable_initial_state": false,
+    "arch": "nova8",
+    "heads": 8,
+    "pattern": "NSNSNSNSN",
+    "mlp_hidden": 2400,
+    "slots": 16
+  },
+  "core": "nova8 NSNSNSNSN",
+  "parameters": 87785161,
+  "scores": {
+    "time": 1792961682.373086,
+    "date": "2026-10-25 20:54",
+    "method": 2,
+    "val": 2.8748,
+    "lang": {
+      "sk": 2.8283,
+      "cs": 3.0278,
+      "pl": 3.216,
+      "en": 3.307,
+      "py": 3.2629,
+      "rs": 2.1854
+    },
+    "lang_tokens": {
+      "sk": 76164,
+      "cs": 31147,
+      "pl": 44562,
+      "en": 87832,
+      "py": 56167,
+      "rs": 110528
+    },
+    "code": {
+      "solved": 55,
+      "tasks": 79,
+      "pass1": 0.6962,
+      "by_level": {
+        "1": "46/55",
+        "2": "9/20",
+        "3": "0/4"
+      },
+      "nll": 0.5827
+    },
+    "creator": -0.0,
+    "web_val": 2.9027,
+    "checkpoint": "evo/director/challengers/attempt-340.pt"
+  },
+  "dataset": "data/text_v4",
+  "git_commit": "d07b707",
+  "other_candidates": [
+    {
+      "checkpoint": "evo/director/challengers/attempt-340.pt",
+      "val": 2.8748,
+      "creator": -0.0
+    }
+  ]
+}

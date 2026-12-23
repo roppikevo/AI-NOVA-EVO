@@ -1,0 +1,383 @@
+{
+ "zaklad": "evo/director/challengers/NOVA8-170M-obnova-ece9553e-H8-odmena-57b661ab576fb18a.pt",
+ "zaklad_id": "bb2a40e5",
+ "kolo": 105,
+ "prijate": [
+  {
+   "kopia": "evo/director/challengers/NOVA8-170M-obnova-kmen-H2-lr-3174cdb3b0d31971.pt",
+   "otazka": "obnova:kmen:H2-lr",
+   "kolo": 2,
+   "kedy": "2026-12-13 00:11",
+   "predtym": "evo/director/kept/NOVA8-170M-koniec-1415000.pt",
+   "trieda": [
+    "d1",
+    1
+   ],
+   "potvrdenie": "potvrdene",
+   "potvrdenie_cisla": {
+    "hlavna": [
+     223,
+     258,
+     49,
+     14,
+     6e-06
+    ],
+    "kontrola": [
+     299,
+     300,
+     1,
+     0
+    ]
+   }
+  },
+  {
+   "kopia": "evo/director/challengers/NOVA8-170M-obnova-9a71a8a9-H5-chyby-dcdd474fa944c05e.pt",
+   "otazka": "obnova:9a71a8a9:H5-chyby",
+   "kolo": 7,
+   "kedy": "2026-12-13 11:10",
+   "predtym": "evo/director/challengers/NOVA8-170M-obnova-kmen-H2-lr-3174cdb3b0d31971.pt",
+   "trieda": [
+    "d1",
+    0
+   ],
+   "potvrdenie": "potvrdene",
+   "potvrdenie_cisla": {
+    "hlavna": [
+     265,
+     282,
+     27,
+     10,
+     0.003816
+    ],
+    "kontrola": [
+     300,
+     300,
+     0,
+     0
+    ]
+   }
+  },
+  {
+   "kopia": "evo/director/challengers/NOVA8-170M-obnova-dd918ec7-H5-chyby-eee2e809b9d816ce.pt",
+   "otazka": "obnova:dd918ec7:H5-chyby",
+   "kolo": 13,
+   "kedy": "2026-12-13 21:44",
+   "predtym": "evo/director/challengers/NOVA8-170M-obnova-9a71a8a9-H5-chyby-dcdd474fa944c05e.pt",
+   "trieda": [
+    "d1",
+    1
+   ],
+   "potvrdenie": "neoverene",
+   "potvrdenie_cisla": {
+    "hlavna": [
+     275,
+     281,
+     16,
+     10,
+     0.16347
+    ],
+    "kontrola": [
+     300,
+     300,
+     0,
+     0
+    ]
+   }
+  },
+  {
+   "kopia": "evo/director/challengers/NOVA8-170M-obnova-dd918ec7-H6-vzor-3a49a108e64914bf.pt",
+   "otazka": "obnova:dd918ec7:H6-vzor",
+   "kolo": 14,
+   "kedy": "2026-12-13 23:26",
+   "predtym": "evo/director/challengers/NOVA8-170M-obnova-9a71a8a9-H5-chyby-dcdd474fa944c05e.pt",
+   "trieda": [
+    "d1",
+    1
+   ],
+   "potvrdenie": "potvrdene",
+   "potvrdenie_cisla": {
+    "hlavna": [
+     269,
+     281,
+     16,
+     4,
+     0.005909
+    ],
+    "kontrola": [
+     300,
+     300,
+     0,
+     0
+    ]
+   }
+  },
+  {
+   "kopia": "evo/director/challengers/NOVA8-170M-obnova-35f6d93e-H6-vzor-89aa61152c225013.pt",
+   "otazka": "obnova:35f6d93e:H6-vzor",
+   "kolo": 20,
+   "kedy": "2026-12-14 10:42",
+   "predtym": "evo/director/challengers/NOVA8-170M-obnova-dd918ec7-H6-vzor-3a49a108e64914bf.pt",
+   "trieda": [
+    "d2",
+    1
+   ],
+   "potvrdenie": "neoverene",
+   "potvrdenie_cisla": {
+    "hlavna": [
+     455,
+     453,
+     68,
+     70,
+     0.600728
+    ],
+    "kontrola": [
+     300,
+     300,
+     0,
+     0
+    ]
+   }
+  },
+  {
+   "kopia": "evo/director/challengers/NOVA8-170M-obnova-35f6d93e-H5-chyby-26837776901b040f.pt",
+   "otazka": "obnova:35f6d93e:H5-chyby:d2f0",
+   "kolo": 39,
+   "kedy": "2026-12-16 18:54",
+   "predtym": "evo/director/challengers/NOVA8-170M-obnova-dd918ec7-H6-vzor-3a49a108e64914bf.pt",
+   "trieda": [
+    "d2",
+    0
+   ],
+   "potvrdenie": "potvrdene",
+   "potvrdenie_cisla": {
+    "hlavna": [
+     442,
+     490,
+     79,
+     31,
+     3e-06
+    ],
+    "kontrola": [
+     300,
+     299,
+     0,
+     1
+    ]
+   }
+  },
+  {
+   "kopia": "evo/director/challengers/NOVA8-170M-obnova-cb5d914b-H5-chyby-81fe2b0aab0bb7f9.pt",
+   "otazka": "obnova:cb5d914b:H5-chyby",
+   "kolo": 40,
+   "kedy": "2026-12-17 00:32",
+   "predtym": "evo/director/challengers/NOVA8-170M-obnova-35f6d93e-H5-chyby-26837776901b040f.pt",
+   "trieda": [
+    "d2",
+    1
+   ],
+   "potvrdenie": "potvrdene",
+   "potvrdenie_cisla": {
+    "hlavna": [
+     495,
+     514,
+     50,
+     31,
+     0.022414
+    ],
+    "kontrola": [
+     300,
+     299,
+     0,
+     1
+    ]
+   }
+  },
+  {
+   "kopia": "evo/director/challengers/NOVA8-170M-obnova-cb5d914b-H6-vzor-e1471690a0405541.pt",
+   "otazka": "obnova:cb5d914b:H6-vzor:d2f1",
+   "kolo": 58,
+   "kedy": "2026-12-19 21:51",
+   "predtym": "evo/director/challengers/NOVA8-170M-obnova-35f6d93e-H5-chyby-26837776901b040f.pt",
+   "trieda": [
+    "d2",
+    1
+   ],
+   "potvrdenie": "potvrdene",
+   "potvrdenie_cisla": {
+    "hlavna": [
+     483,
+     498,
+     43,
+     28,
+     0.047962
+    ],
+    "kontrola": [
+     300,
+     300,
+     0,
+     0
+    ]
+   }
+  },
+  {
+   "kopia": "evo/director/challengers/NOVA8-170M-obnova-ff8b123d-Q4-L11-1dc5fb5c6add8222.pt",
+   "otazka": "obnova:ff8b123d:Q4-L11:d2f0",
+   "kolo": 71,
+   "kedy": "2026-12-20 19:47",
+   "predtym": "evo/director/challengers/NOVA8-170M-obnova-cb5d914b-H6-vzor-e1471690a0405541.pt",
+   "trieda": [
+    "d2",
+    0
+   ],
+   "potvrdenie": "neoverene",
+   "potvrdenie_cisla": {
+    "hlavna": [
+     494,
+     495,
+     14,
+     13,
+     0.5
+    ],
+    "kontrola": [
+     300,
+     300,
+     0,
+     0
+    ]
+   }
+  },
+  {
+   "kopia": "evo/director/challengers/NOVA8-170M-obnova-ff8b123d-H8-odmena-71a5b7eda30a50c8.pt",
+   "otazka": "obnova:ff8b123d:H8-odmena:d2f0",
+   "kolo": 74,
+   "kedy": "2026-12-20 23:14",
+   "predtym": "evo/director/challengers/NOVA8-170M-obnova-cb5d914b-H6-vzor-e1471690a0405541.pt",
+   "trieda": [
+    "d2",
+    0
+   ],
+   "potvrdenie": "potvrdene",
+   "potvrdenie_cisla": {
+    "hlavna": [
+     479,
+     552,
+     81,
+     8,
+     0.0
+    ],
+    "kontrola": [
+     299,
+     300,
+     1,
+     0
+    ]
+   }
+  },
+  {
+   "kopia": "evo/director/challengers/NOVA8-170M-obnova-633aef01-H8-odmena-95776a0f4b74c569.pt",
+   "otazka": "obnova:633aef01:H8-odmena:d3f0",
+   "kolo": 79,
+   "kedy": "2026-12-21 13:37",
+   "predtym": "evo/director/challengers/NOVA8-170M-obnova-ff8b123d-H8-odmena-71a5b7eda30a50c8.pt",
+   "trieda": [
+    "d3",
+    0
+   ],
+   "potvrdenie": "potvrdene",
+   "potvrdenie_cisla": {
+    "hlavna": [
+     412,
+     521,
+     131,
+     22,
+     0.0
+    ],
+    "kontrola": [
+     300,
+     300,
+     0,
+     0
+    ]
+   }
+  },
+  {
+   "kopia": "evo/director/challengers/NOVA8-170M-obnova-ece9553e-H8-odmena-57b661ab576fb18a.pt",
+   "otazka": "obnova:ece9553e:H8-odmena:d3f1",
+   "kolo": 80,
+   "kedy": "2026-12-21 18:46",
+   "predtym": "evo/director/challengers/NOVA8-170M-obnova-633aef01-H8-odmena-95776a0f4b74c569.pt",
+   "trieda": [
+    "d3",
+    1
+   ],
+   "potvrdenie": "potvrdene",
+   "potvrdenie_cisla": {
+    "hlavna": [
+     527,
+     548,
+     32,
+     11,
+     0.000957
+    ],
+    "kontrola": [
+     300,
+     300,
+     0,
+     0
+    ]
+   }
+  }
+ ],
+ "stav": "bezi",
+ "diag": {
+  "d1/forma1": {
+   "spravne": 128,
+   "n": 150
+  },
+  "d1/forma0": {
+   "spravne": 132,
+   "n": 150
+  },
+  "d2/forma1": {
+   "spravne": 133,
+   "n": 150
+  },
+  "d2/forma0": {
+   "spravne": 131,
+   "n": 150
+  },
+  "d3/forma1": {
+   "spravne": 136,
+   "n": 150
+  },
+  "d3/forma0": {
+   "spravne": 134,
+   "n": 150
+  },
+  "mat1/forma1": {
+   "spravne": 0,
+   "n": 0
+  },
+  "mat1/forma0": {
+   "spravne": 0,
+   "n": 0
+  },
+  "prog1/forma1": {
+   "spravne": 0,
+   "n": 0
+  },
+  "prog1/forma0": {
+   "spravne": 38,
+   "n": 150
+  }
+ },
+ "diag_zaklad": "evo/director/challengers/NOVA8-170M-obnova-ece9553e-H8-odmena-57b661ab576fb18a.pt",
+ "preco": "",
+ "legacy": {
+  "zaklad": "evo/director/challengers/NOVA8-170M-obnova-ece9553e-H8-odmena-57b661ab576fb18a.pt",
+  "trieda": [
+   "mat1",
+   0
+  ]
+ }
+}
